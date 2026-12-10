@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useStore } from '../lib/store';
 import type { Nav } from '../App';
 import { proxied } from '../lib/http';
+import { canShowMangaMetadata } from '../sources';
 import { getDisplayTitle } from '../lib/i18n';
 import Icon from '../components/Icon';
 
@@ -62,7 +63,7 @@ export default function History({ nav }: { nav: Nav }) {
               style={{ cursor: 'pointer' }}
               onClick={() => nav.open(h.manga)}
             >
-              {h.manga.cover && (
+              {canShowMangaMetadata(h.manga) && h.manga.cover && (
                 <img className="hcover" src={proxied(h.manga.cover, h.manga.coverReferer)} />
               )}
               <div>

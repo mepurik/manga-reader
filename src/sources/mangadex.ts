@@ -3,6 +3,11 @@ import { GENRES, type CatalogFilter, type Chapter, type Lang, type Manga, type P
 
 const API = 'https://api.mangadex.org';
 
+const responseList = (response: { data?: unknown }): any[] => {
+  if (!Array.isArray(response?.data)) throw new Error('MangaDex: unexpected list response');
+  return response.data;
+};
+
 const pickLoc = (obj: Record<string, string> = {}) =>
   obj.ru || obj.en || obj['ja-ro'] || obj['ko-ro'] || obj['zh-ro'] || Object.values(obj)[0] || '';
 
@@ -14,9 +19,7 @@ const collectAltTitles = (a: any): string[] => {
   if (Array.isArray(a.altTitles)) {
     for (const obj of a.altTitles) {
       if (obj && typeof obj === 'object') {
-        if (typeof obj.ru === 'string') out.push(obj.ru);
-        if (typeof obj.en === 'string') out.push(obj.en);
-        if (typeof obj['ja-ro'] === 'string') out.push(obj['ja-ro']);
+        for (const value of Object.values(obj)) if (typeof value === 'string' && value) out.push(value);
       }
     }
   }
@@ -35,6 +38,8 @@ const toManga = (d: any, ratingsMap?: Record<string, number>): Manga => {
   const cr = a.contentRating;
   const isHentai = cr === 'pornographic';
   const isAdult = !isHentai && cr === 'erotica';
+  const tags: string[] = (a.tags || []).map((t: any) => pickLoc(t.attributes?.name)).filter(Boolean);
+  const isComics = tags.some((tag: string) => /^comic$|^western comic$/i.test(tag.trim()));
   return {
     id: d.id,
     sourceId: 'mangadex',
@@ -44,10 +49,12 @@ const toManga = (d: any, ratingsMap?: Record<string, number>): Manga => {
     description: pickLoc(a.description),
     author,
     status: a.status,
-    tags: (a.tags || []).map((t: any) => pickLoc(t.attributes?.name)).filter(Boolean),
+    year: typeof a.year === 'number' ? a.year : undefined,
+    tags,
     kind,
     isAdult,
     isHentai,
+    isComics,
     rating: ratingsMap?.[d.id],
   };
 };
@@ -122,19 +129,20 @@ const buildQuery = (page: number, f: CatalogFilter, title?: string) => {
 
 export const mangadex: Source = {
   id: 'mangadex',
+  supportsExplicitCatalog: true,
   name: 'MangaDex',
   lang: 'multi',
 
   async popular(page = 1, f: CatalogFilter) {
     const r = await reqJson(`${API}/manga?${buildQuery(page, f)}`);
-    const raw: any[] = r.data || [];
+    const raw = responseList(r);
     const ratings = await fetchRatings(raw.map((d) => d.id));
     return raw.map((d) => toManga(d, ratings));
   },
 
   async search(q: string, page = 1, f: CatalogFilter) {
     const r = await reqJson(`${API}/manga?${buildQuery(page, f, q)}`);
-    const raw: any[] = r.data || [];
+    const raw = responseList(r);
     const ratings = await fetchRatings(raw.map((d) => d.id));
     return raw.map((d) => toManga(d, ratings));
   },
@@ -144,6 +152,7 @@ export const mangadex: Source = {
       reqJson(`${API}/manga/${id}?includes[]=cover_art&includes[]=author`),
       fetchRatings([id]),
     ]);
+    if (!r?.data?.id) throw new Error('MangaDex: title not found');
     return toManga(r.data, ratings);
   },
 
@@ -157,31 +166,27 @@ export const mangadex: Source = {
           `&order[chapter]=desc&includeEmptyPages=0&includeFuturePublishAt=0` +
           `&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic`;
         const r = await reqJson(url);
-        const batch: any[] = (r.data || []).filter(
-          (c: any) => !c.attributes?.externalUrl && (c.attributes?.pages ?? 1) > 0,
-        );
-        all.push(...batch);
-        if ((r.data || []).length < 500) break;
+        const batch = responseList(r);
+        all.push(...batch.filter((c) => c?.id && !c.attributes?.externalUrl && (c.attributes?.pages ?? 1) > 0));
+        if (batch.length < 500) break;
       }
       return all;
     };
 
     const primaryLangs = lang === 'all' ? ['ru', 'en'] : [lang];
-    let list = await fetchFeed(primaryLangs);
-    if (!list.length && lang !== 'all') {
-      list = await fetchFeed(['ru', 'en']);
-    }
+    const list = await fetchFeed(primaryLangs);
 
     const seen = new Set<string>();
     const out: Chapter[] = [];
     for (const c of list) {
       const a = c.attributes || {};
-      const key = `${a.translatedLanguage}:${a.chapter ?? c.id}`;
+      const key = `${a.translatedLanguage}:${a.volume ?? ''}:${a.chapter ?? c.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({
         id: c.id,
         number: a.chapter || '',
+        volume: a.volume || undefined,
         title: `${a.chapter ? `Гл. ${a.chapter}` : 'Сигл'}${a.title ? ` — ${a.title}` : ''} [${(a.translatedLanguage || '').toUpperCase()}]`,
         date: a.publishAt?.slice(0, 10),
         lang: a.translatedLanguage,
@@ -192,9 +197,19 @@ export const mangadex: Source = {
 
   async pages(chapterId: string): Promise<Page[]> {
     const r = await reqJson(`${API}/at-home/server/${chapterId}`);
-    const h = r.chapter.hash;
-    const files: string[] = r.chapter.dataSaver?.length ? r.chapter.dataSaver : r.chapter.data;
-    const mode = r.chapter.dataSaver?.length ? 'data-saver' : 'data';
-    return files.map((f) => ({ url: `${r.baseUrl}/${mode}/${h}/${f}` }));
+    const full = Array.isArray(r?.chapter?.data) ? r.chapter.data : [];
+    const compressed = Array.isArray(r?.chapter?.dataSaver) ? r.chapter.dataSaver : [];
+    const useCompressed = compressed.length > 0 && compressed.length >= full.length;
+    const files: unknown[] = useCompressed ? compressed : full;
+    const base = typeof r?.baseUrl === 'string' ? r.baseUrl.replace(/\/+$/, '') : '';
+    const hash = r?.chapter?.hash;
+    if (!/^https?:\/\//i.test(base) || typeof hash !== 'string' || !hash) {
+      throw new Error('MangaDex: page server response is incomplete');
+    }
+    const mode = useCompressed ? 'data-saver' : 'data';
+    return files.map((file) => {
+      if (typeof file !== 'string' || !file) throw new Error('MangaDex: invalid page filename');
+      return { url: `${base}/${mode}/${encodeURIComponent(hash)}/${encodeURIComponent(file)}` };
+    });
   },
 };

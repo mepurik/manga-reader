@@ -1,115 +1,65 @@
-import { useEffect, useRef, useState } from 'react';
-import { getSource } from '../sources';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { chapterLoadMessage, discoverChapterAlternatives, loadChapterPages, type ChapterAlternative } from '../sources/chapterRecovery';
 import type { Chapter, Manga, Page } from '../sources/types';
 import type { Nav } from '../App';
-import { proxied, translatePageApi, type TranslatedBubble } from '../lib/http';
+import { prepareChapter, proxied } from '../lib/http';
 import {
-  mkey,
+  matchesBookmark,
   UPSCALE_OPTIONS,
   useStore,
-  type AutoTranslateLang,
   type ReadMode,
   type UpscaleMode,
 } from '../lib/store';
 import { getDisplayTitle } from '../lib/i18n';
 import Icon from '../components/Icon';
 
-function PageWithTranslation({
+function PageImage({
   pageItem,
   upscale,
-  autoTranslate,
   maxWidthStyle,
   widthStyle,
   maxHeightStyle,
-  imgFilter,
-  translatingLabel,
+  failureMessage,
+  onFailure,
 }: {
   pageItem: Page;
   upscale: UpscaleMode;
-  autoTranslate: AutoTranslateLang;
   maxWidthStyle: string;
   widthStyle: string;
   maxHeightStyle?: string;
-  imgFilter?: string;
-  translatingLabel: string;
+  failureMessage: string;
+  onFailure: () => void;
 }) {
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [inView, setInView] = useState(false);
-  const [bubbles, setBubbles] = useState<TranslatedBubble[]>([]);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) setInView(true);
-      },
-      { rootMargin: '600px 0px' },
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (autoTranslate === 'off' || !inView) {
-      if (autoTranslate === 'off') setBubbles([]);
-      return;
-    }
-    let cancelled = false;
-    setBusy(true);
-    translatePageApi(pageItem.url, pageItem.referer, autoTranslate)
-      .then((res) => {
-        if (!cancelled) setBubbles(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setBusy(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [pageItem.url, autoTranslate, inView]);
-
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [original, setOriginal] = useState(false);
   return (
     <div
-      ref={wrapRef}
-      className="page-wrap"
+      className={'page-wrap' + (status === 'ready' ? '' : ' page-placeholder')}
       style={{
         maxWidth: maxWidthStyle,
         width: widthStyle,
       }}
     >
-      <img
-        src={proxied(pageItem.url, pageItem.referer, upscale)}
-        loading="lazy"
+      {status === 'failed' ? <p className="err" role="status">{failureMessage}</p> : <img
+        src={proxied(pageItem.url, pageItem.referer, original ? 'off' : upscale, pageItem.cookie)}
+        alt=""
+        loading={maxHeightStyle ? 'eager' : 'lazy'}
+        onLoad={() => setStatus('ready')}
+        onError={() => {
+          if (upscale !== 'off' && !original) {
+            setOriginal(true);
+            return;
+          }
+          setStatus('failed');
+          onFailure();
+        }}
         style={{
           width: '100%',
           maxHeight: maxHeightStyle,
           display: 'block',
           objectFit: 'contain',
-          filter: imgFilter,
         }}
-      />
-      {busy && autoTranslate !== 'off' && (
-        <div className="ocr-status-pill">{translatingLabel}</div>
-      )}
-      {autoTranslate !== 'off' &&
-        bubbles.map((b, idx) => (
-          <div
-            key={idx}
-            className="ocr-bubble"
-            title={b.original}
-            style={{
-              left: `${b.x}%`,
-              top: `${b.y}%`,
-              width: `${b.w}%`,
-              minHeight: `${b.h}%`,
-            }}
-          >
-            <span>{b.translated}</span>
-          </div>
-        ))}
+      />}
     </div>
   );
 }
@@ -119,15 +69,19 @@ export default function Reader({
   chapters,
   index,
   startPage = 0,
+  initialPages,
   nav,
   onChapter,
+  onSource,
 }: {
   manga: Manga;
   chapters: Chapter[];
   index: number;
   startPage?: number;
+  initialPages?: Page[];
   nav: Nav;
   onChapter: (i: number) => void;
+  onSource: (alternative: ChapterAlternative) => void;
 }) {
   const {
     settings,
@@ -136,48 +90,78 @@ export default function Reader({
     recordStats,
     bookmarks,
     toggleBookmark,
-    toggleChapterRead,
+    completeChapter,
     uiLang,
     t,
   } = useStore();
   const ch = chapters[index];
 
-  const [pages, setPages] = useState<Page[]>([]);
+  const [pages, setPages] = useState<Page[]>(initialPages || []);
   const [page, setPage] = useState(startPage);
   const [mode, setMode] = useState<ReadMode>(settings.mode);
   const [upscale, setUpscale] = useState<UpscaleMode>(settings.upscale || 'rust_manga_hq');
-  const [autoTranslate, setAutoTranslate] = useState<AutoTranslateLang>(settings.autoTranslate || 'off');
   const [bar, setBar] = useState(true);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialPages);
+  const [attempt, setAttempt] = useState(0);
   const [err, setErr] = useState('');
+  const [imageFailed, setImageFailed] = useState(false);
+  const [alternatives, setAlternatives] = useState<ChapterAlternative[]>([]);
+  const [checkingSources, setCheckingSources] = useState(false);
+  const readingFailed = !loading && (Boolean(err) || imageFailed || !pages.length);
+  const recoveryLang = settings.lang !== 'all' && (ch.lang === 'ru' || ch.lang === 'en') ? ch.lang : settings.lang;
+  const sourceRecoveryKey = [recoveryLang, ...settings.selectedSources].join(',');
   const scroller = useRef<HTMLDivElement>(null);
   const seenPages = useRef(new Set<number>());
+  const resumePage = useRef(startPage);
 
   useEffect(() => {
+    if (initialPages && attempt === 0) return;
+    let active = true;
+    loadChapterPages(manga.sourceId, ch.id)
+      .then((list) => {
+        if (!active) return;
+        const initial = Math.min(Math.max(0, Math.trunc(resumePage.current) || 0), Math.max(0, list.length - 1));
+        resumePage.current = initial;
+        setPage(initial);
+        setPages(list);
+      })
+      .catch((e) => { if (active) setErr(chapterLoadMessage(e)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [manga.sourceId, ch.id, initialPages, attempt]);
+
+  const retryChapter = () => {
+    resumePage.current = page;
     setLoading(true);
     setErr('');
     setPages([]);
-    setPage(startPage);
-    seenPages.current.clear();
+    setImageFailed(false);
+    setAlternatives([]);
+    setAttempt((value) => value + 1);
+  };
 
-    toggleChapterRead(manga, ch, true);
+  useEffect(() => {
+    if (!readingFailed) return;
+    let active = true;
+    setAlternatives([]);
+    setCheckingSources(true);
+    void discoverChapterAlternatives(manga, ch, settings, recoveryLang, (alternative) => {
+      if (active) setAlternatives((items) => [...items, alternative]);
+    }, () => active).finally(() => {
+      if (active) setCheckingSources(false);
+    });
+    return () => { active = false; };
+  }, [readingFailed, manga, ch, sourceRecoveryKey]);
 
-    getSource(manga.sourceId)
-      .pages(ch.id)
-      .then((list) => {
-        setPages(list);
-        recordStats(manga, 1, 0, 1);
-        seenPages.current.add(startPage);
-        if (startPage > 0 && mode === 'webtoon') {
-          setTimeout(() => {
-            const imgs = scroller.current?.querySelectorAll('img');
-            imgs?.[startPage]?.scrollIntoView();
-          }, 150);
-        }
-      })
-      .catch((e) => setErr(e.message || String(e)))
-      .finally(() => setLoading(false));
-  }, [ch.id]);
+  useEffect(() => {
+    if (pages.length) void prepareChapter(pages.slice(resumePage.current + 1, resumePage.current + 5), upscale);
+  }, [pages, upscale]);
+
+  useLayoutEffect(() => {
+    if (mode === 'webtoon' && pages.length) {
+      scroller.current?.children[resumePage.current]?.scrollIntoView({ block: 'start' });
+    }
+  }, [mode, pages, upscale]);
 
   // Custom mouse wheel sensitivity handler
   useEffect(() => {
@@ -196,69 +180,96 @@ export default function Reader({
   }, [mode, settings.scrollSensitivity]);
 
   useEffect(() => {
+    if (loading || !pages.length) return;
     const timer = setInterval(() => {
-      if (document.hasFocus()) recordStats(manga, 0, 5, 0);
+      if (document.hasFocus() && document.visibilityState === 'visible') recordStats(manga, 0, 5);
     }, 5000);
     return () => clearInterval(timer);
-  }, [ch.id]);
-
-  useEffect(() => {
-    if (!pages.length) return;
-    recordHistory({ manga, chapterId: ch.id, chapterTitle: ch.title, page, at: Date.now() });
-    if (!seenPages.current.has(page)) {
-      seenPages.current.add(page);
-      recordStats(manga, 1, 0, 0);
-    }
-  }, [page, pages.length]);
+  }, [ch.id, loading, pages.length]);
 
   const step = mode === 'double' ? 2 : 1;
+  useEffect(() => {
+    if (loading || !pages.length) return;
+    resumePage.current = page;
+    recordHistory({ manga, chapterId: ch.id, chapterTitle: ch.title, page, at: Date.now() });
+    let added = 0;
+    for (let i = page; i < Math.min(page + step, pages.length); i++) {
+      if (seenPages.current.has(i)) continue;
+      seenPages.current.add(i);
+      added++;
+    }
+    if (added) recordStats(manga, added, 0);
+  }, [page, pages.length, loading, step]);
+
   const prevChapter = () => index < chapters.length - 1 && onChapter(index + 1);
-  const nextChapter = () => index > 0 && onChapter(index - 1);
+  const nextChapter = () => {
+    if (index <= 0 || !pages.length || loading || readingFailed) return;
+    completeChapter(manga, ch);
+    onChapter(index - 1);
+  };
 
-  const prev = () => (page - step >= 0 ? setPage(page - step) : prevChapter());
-  const next = () => (page + step < pages.length ? setPage(page + step) : nextChapter());
+  const prev = () => (page > 0 ? setPage(Math.max(0, page - step)) : prevChapter());
+  const finishChapter = () => {
+    if (!pages.length || loading || readingFailed) return;
+    completeChapter(manga, ch);
+    if (index > 0) onChapter(index - 1);
+    else nav.back();
+  };
+  const next = () => (page + step < pages.length ? setPage(page + step) : finishChapter());
 
+  /** Move one page and keep the webtoon scroller in sync. */
+  const goPage = (delta: number) => {
+    if (!pages.length) return;
+    const target = Math.max(0, Math.min(pages.length - 1, page + delta));
+    if (target === page) return;
+    if (mode === 'webtoon') {
+      scroller.current?.children[target]?.scrollIntoView({ block: 'start' });
+    } else setPage(target);
+  };
+
+  // Arrow keys: right/left = next/previous chapter, up/down = previous/next page.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (mode !== 'webtoon') {
-        if (e.key === 'ArrowRight' || e.key === ' ') next();
-        if (e.key === 'ArrowLeft') prev();
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) return;
+
+      switch (e.key) {
+        case 'ArrowRight':
+          e.preventDefault();
+          nextChapter();
+          break;
+        case 'ArrowLeft':
+          e.preventDefault();
+          prevChapter();
+          break;
+        case 'ArrowUp':
+          e.preventDefault();
+          goPage(-1);
+          break;
+        case 'ArrowDown':
+          e.preventDefault();
+          goPage(1);
+          break;
+        case ' ':
+          if (mode !== 'webtoon') {
+            e.preventDefault();
+            next();
+          }
+          break;
+        case 'Escape':
+          nav.back();
+          break;
       }
-      if (e.key === 'Escape') nav.back();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, [mode, page, pages.length, index, chapters.length, loading, nav]);
 
-  const bookmarked = bookmarks.some((b) => b.id === `${mkey(manga)}:${ch.id}:${page}`);
-  const imgFilter =
-    upscale === 'anime4k'
-      ? 'url(#anime4k-shader) contrast(1.06)'
-      : upscale === 'rust_ink'
-      ? 'url(#ink-shader) contrast(1.18) brightness(1.03)'
-      : undefined;
+  const bookmarked = bookmarks.some((b) => matchesBookmark(b, manga, ch.id, page));
 
   return (
     <div className="reader">
-      <svg width="0" height="0" style={{ position: 'absolute', pointerEvents: 'none' }}>
-        <defs>
-          <filter id="anime4k-shader" colorInterpolationFilters="sRGB">
-            <feConvolveMatrix
-              order="3 3"
-              preserveAlpha="true"
-              kernelMatrix="0 -0.45 0 -0.45 2.8 -0.45 0 -0.45 0"
-            />
-          </filter>
-          <filter id="ink-shader" colorInterpolationFilters="sRGB">
-            <feConvolveMatrix
-              order="3 3"
-              preserveAlpha="true"
-              kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0"
-            />
-          </filter>
-        </defs>
-      </svg>
-
       <div className={'rbar' + (bar ? '' : ' hidden')}>
         <button className="btn" onClick={nav.back}>
           <Icon name="back" size={16} /> {t('back')}
@@ -269,23 +280,6 @@ export default function Reader({
         <span className="muted">
           {pages.length ? `${page + 1} / ${pages.length}` : ''}
         </span>
-
-        {/* Автоперевод страниц (OCR + Google Translate) */}
-        <select
-          className="select"
-          value={autoTranslate}
-          onChange={(e) => {
-            const v = e.target.value as AutoTranslateLang;
-            setAutoTranslate(v);
-            updateSettings({ autoTranslate: v });
-          }}
-        >
-          <option value="off">{t('tr_off')}</option>
-          <option value="ru">{t('tr_ru')}</option>
-          <option value="en">{t('tr_en')}</option>
-          <option value="es">{t('tr_es')}</option>
-          <option value="de">{t('tr_de')}</option>
-        </select>
 
         {/* Переключатель режима апскейлера */}
         <select
@@ -307,7 +301,11 @@ export default function Reader({
         <select
           className="select"
           value={mode}
-          onChange={(e) => setMode(e.target.value as ReadMode)}
+          onChange={(e) => {
+            const value = e.target.value as ReadMode;
+            setMode(value);
+            updateSettings({ mode: value });
+          }}
         >
           <option value="webtoon">{t('mode_webtoon')}</option>
           <option value="single">{t('mode_single')}</option>
@@ -316,6 +314,7 @@ export default function Reader({
 
         <button
           className={'btn' + (bookmarked ? ' primary' : '')}
+          disabled={loading || !pages.length}
           onClick={() =>
             toggleBookmark({
               manga,
@@ -331,13 +330,30 @@ export default function Reader({
         <button className="btn" disabled={index >= chapters.length - 1} onClick={prevChapter}>
           {t('prev_ch')}
         </button>
-        <button className="btn" disabled={index <= 0} onClick={nextChapter}>
+        <button className="btn" disabled={index <= 0 || loading || !pages.length || readingFailed} onClick={nextChapter}>
           {t('next_ch')}
         </button>
       </div>
 
       {loading && <div className="muted center" style={{ marginTop: 80 }}>{t('loading_pages')}</div>}
-      {err && <div className="err" style={{ margin: 80 }}>{err}</div>}
+      {!loading && !err && !pages.length && <div className="muted center" style={{ marginTop: 80 }}>{t('no_pages')}</div>}
+      {err && <div className="err" style={{ margin: 20 }}>
+        {t('reader_chapter_failed')} · {err}
+      </div>}
+      {readingFailed && (
+        <div className="reader-source-action panel">
+          <button className="btn small-btn" onClick={retryChapter}>{t('reader_retry_chapter')}</button>
+          {alternatives.map((alternative) => (
+            <button key={alternative.manga.sourceId} className="btn small-btn" onClick={() => onSource(alternative)}>
+              {t(alternative.manga.sourceId === manga.sourceId ? 'reader_updated_chapter' : 'reader_same_chapter')} · {alternative.sourceName}
+              {alternative.chapters[alternative.index].lang ? ` (${alternative.chapters[alternative.index].lang!.toUpperCase()})` : ''}
+            </button>
+          ))}
+          {!alternatives.length && <span className="muted" role="status">
+            {t(checkingSources ? 'reader_checking_sources' : 'reader_no_alternatives')}
+          </span>}
+        </div>
+      )}
 
       {mode === 'webtoon' ? (
         <div
@@ -346,23 +362,27 @@ export default function Reader({
           onClick={() => setBar((b) => !b)}
           onScroll={(e) => {
             const el = e.currentTarget;
-            const idx = Math.min(
-              pages.length - 1,
-              Math.floor((el.scrollTop / Math.max(1, el.scrollHeight)) * pages.length),
-            );
-            if (idx >= 0 && idx !== page) setPage(idx);
+            if (!pages.length) return;
+            const anchor = el.getBoundingClientRect().top + el.clientHeight / 3;
+            let first = 0;
+            let last = pages.length - 1;
+            while (first < last) {
+              const mid = Math.floor((first + last) / 2);
+              if (el.children[mid].getBoundingClientRect().bottom <= anchor) first = mid + 1;
+              else last = mid;
+            }
+            if (first !== page) setPage(first);
           }}
         >
           {pages.map((p, i) => (
-            <PageWithTranslation
+            <PageImage
               key={`${i}-${upscale}`}
               pageItem={p}
+              failureMessage={t('page_load_error')}
+              onFailure={() => setImageFailed(true)}
               upscale={upscale}
-              autoTranslate={autoTranslate}
               maxWidthStyle={settings.fitWidth ? `${settings.maxWidth}px` : 'none'}
               widthStyle={settings.fitWidth ? '100%' : 'auto'}
-              imgFilter={imgFilter}
-              translatingLabel={t('translating_page')}
             />
           ))}
           {pages.length > 0 && (
@@ -370,8 +390,8 @@ export default function Reader({
               <button className="btn" disabled={index >= chapters.length - 1} onClick={(e) => { e.stopPropagation(); prevChapter(); }}>
                 {t('prev_ch')}
               </button>
-              <button className="btn primary" disabled={index <= 0} onClick={(e) => { e.stopPropagation(); nextChapter(); }}>
-                {t('next_ch')}
+              <button className="btn primary" disabled={readingFailed} onClick={(e) => { e.stopPropagation(); finishChapter(); }}>
+                {t(index > 0 ? 'next_ch' : 'finish_ch')}
               </button>
             </div>
           )}
@@ -387,16 +407,15 @@ export default function Reader({
           }}
         >
           {pages.slice(page, page + step).map((p, i) => (
-            <PageWithTranslation
+            <PageImage
               key={`${page + i}-${upscale}`}
               pageItem={p}
+              failureMessage={t('page_load_error')}
+              onFailure={() => setImageFailed(true)}
               upscale={upscale}
-              autoTranslate={autoTranslate}
               maxWidthStyle={mode === 'double' ? '49%' : '100%'}
               widthStyle="auto"
               maxHeightStyle="100vh"
-              imgFilter={imgFilter}
-              translatingLabel={t('translating_page')}
             />
           ))}
         </div>

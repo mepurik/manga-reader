@@ -1,16 +1,39 @@
+import { useEffect, useState } from 'react';
 import {
   UPSCALE_OPTIONS,
   useStore,
-  type AutoTranslateLang,
   type ReadMode,
   type UpscaleMode,
 } from '../lib/store';
 import type { ContentFilter, Lang, UILang } from '../sources/types';
+import { catalogSources } from '../sources';
+import {
+  hasAllhenSession,
+  openAllhenAccount,
+  readAllhenCookies,
+  subscribeAllhenAuth,
+} from '../lib/allhenAuth';
+import { clearImageCache, configureCache, getCacheStats } from '../lib/http';
+import Icon from '../components/Icon';
 
 export default function Settings() {
   const { settings, updateSettings, t } = useStore();
   const scrollSens = settings.scrollSensitivity ?? 1.0;
-  const autoTr = settings.autoTranslate ?? 'off';
+  const [allhenLoggedIn, setAllhenLoggedIn] = useState(hasAllhenSession());
+  const [cacheStats, setCacheStats] = useState({ bytes: 0, files: 0 });
+  const [cacheMsg, setCacheMsg] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void configureCache(settings.cacheLimitMb, settings.cacheTtlDays)
+      .then(getCacheStats)
+      .then((stats) => { if (active) setCacheStats(stats); });
+    return () => { active = false; };
+  }, [settings.cacheLimitMb, settings.cacheTtlDays]);
+
+  useEffect(() => {
+    return subscribeAllhenAuth(setAllhenLoggedIn);
+  }, []);
 
   return (
     <div style={{ maxWidth: 880 }}>
@@ -54,30 +77,15 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* Автоперевод страниц манги (OCR + Translate) */}
+        {/* Автоперевод — заглушка */}
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-title">{t('set_auto_translate')}</div>
-            <div className="setting-sub">{t('set_auto_translate_desc')}</div>
+            <div className="setting-title">{t('set_auto_translate_soon')}</div>
           </div>
           <div className="seg-group">
-            {(
-              [
-                { id: 'off', label: t('no') },
-                { id: 'ru', label: 'RU' },
-                { id: 'en', label: 'EN' },
-                { id: 'es', label: 'ES' },
-                { id: 'de', label: 'DE' },
-              ] as { id: AutoTranslateLang; label: string }[]
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                className={'seg-btn' + (autoTr === opt.id ? ' active' : '')}
-                onClick={() => updateSettings({ autoTranslate: opt.id })}
-              >
-                {opt.label}
-              </button>
-            ))}
+            <button className="seg-btn" disabled>
+              {t('set_auto_translate_soon')}
+            </button>
           </div>
         </div>
 
@@ -130,21 +138,114 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* Хентай */}
+        {/* Только азиатская манга */}
         <div className="setting-row">
           <div className="setting-info">
-            <div className="setting-title">{t('set_hentai')}</div>
+            <div className="setting-title">{t('set_comics')}</div>
+            <div className="setting-sub">{t('set_comics_desc')}</div>
           </div>
           <div className="seg-group">
-            {(['hide', 'allow', 'only'] as ContentFilter[]).map((v) => (
-              <button
-                key={v}
-                className={'seg-btn' + ((settings.hentai || 'hide') === v ? ' active' : '')}
-                onClick={() => updateSettings({ hentai: v })}
-              >
-                {v === 'hide' ? t('hentai_hide') : v === 'allow' ? t('hentai_allow') : t('hentai_only')}
-              </button>
-            ))}
+            <button
+              className={'seg-btn' + (settings.hideComics !== false ? ' active' : '')}
+              onClick={() => updateSettings({ hideComics: true, comicsSourcesEnabled: [] })}
+            >
+              {t('yes')}
+            </button>
+            <button
+              className={'seg-btn' + (settings.hideComics === false ? ' active' : '')}
+              onClick={() =>
+                updateSettings({
+                  hideComics: false,
+                  comicsSourcesEnabled: catalogSources.filter((s) => s.isComicsSource).map((s) => s.id),
+                })
+              }
+            >
+              {t('no')}
+            </button>
+          </div>
+        </div>
+
+        {/* Источники каталога */}
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-title">{t('set_sources')}</div>
+            <div className="setting-sub">{t('set_sources_desc')}</div>
+          </div>
+          <div className="seg-group">
+            <button
+              className="seg-btn"
+              onClick={() =>
+                updateSettings({
+                  selectedSources: catalogSources.map((s) => s.id),
+                  comicsSourcesEnabled: catalogSources.filter((s) => s.isComicsSource).map((s) => s.id),
+                })
+              }
+            >
+              {t('select_all')}
+            </button>
+            <button
+              className="seg-btn"
+              onClick={() =>
+                updateSettings({
+                  selectedSources: catalogSources.map((s) => s.id),
+                  comicsSourcesEnabled: catalogSources.filter((s) => s.isComicsSource).map((s) => s.id),
+                })
+              }
+            >
+              {t('btn_reset')}
+            </button>
+          </div>
+          <div className="chips" style={{ width: '100%', marginTop: 8, marginBottom: 0 }}>
+            {catalogSources.map((s) => {
+              const selected = settings.selectedSources ?? catalogSources.map((x) => x.id);
+              const on = selected.includes(s.id);
+              return (
+                <button
+                  key={s.id}
+                  className={'chip' + (on ? ' on' : '')}
+                  onClick={() => {
+                    const next = on
+                      ? selected.length > 1
+                        ? selected.filter((x) => x !== s.id)
+                        : selected
+                      : [...selected, s.id];
+                    const enabledComics = new Set(settings.comicsSourcesEnabled || []);
+                    if (s.isComicsSource) {
+                      if (on && next.includes(s.id)) enabledComics.delete(s.id);
+                      else if (!on) enabledComics.add(s.id);
+                    }
+                    updateSettings({ selectedSources: next, comicsSourcesEnabled: [...enabledComics] });
+                  }}
+                >
+                  {on && <Icon name="check" size={13} />}
+                  <span>{s.name}</span>
+                  {s.isHentaiSource ? (
+                    <span className="muted" style={{ fontSize: 11 }}>({t('source_tag_hentai')})</span>
+                  ) : s.isAdultSource ? (
+                    <span className="muted" style={{ fontSize: 11 }}>({t('source_tag_adult')})</span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Аккаунт AllHentai (сессия только в памяти) */}
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-title">{t('set_allhen')}</div>
+            <div className="setting-sub">{t('set_allhen_desc')}</div>
+            <div className="setting-sub">
+              {allhenLoggedIn ? t('allhen_status_on') : t('allhen_status_off')}
+            </div>
+          </div>
+          <div className="seg-group">
+            <button className="seg-btn" onClick={openAllhenAccount}>
+              {t('allhen_login')}
+            </button>
+            <button className="seg-btn" onClick={readAllhenCookies}>
+              {t('allhen_refresh')}
+            </button>
           </div>
         </div>
 
@@ -240,6 +341,65 @@ export default function Settings() {
             </div>
           );
         })}
+      </div>
+
+      <h3 style={{ marginTop: 24 }}>{t('set_cache')}</h3>
+      <p className="muted" style={{ marginTop: -4, marginBottom: 12 }}>
+        {t('set_cache_desc')}
+      </p>
+      <div className="panel settings-card">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-title">{t('cache_limit')}</div>
+          </div>
+          <input
+            className="input number-input"
+            type="number"
+            min={500}
+            max={10000}
+            step={256}
+            value={settings.cacheLimitMb}
+            onChange={(e) => {
+              const n = Math.max(500, Math.min(10000, Number(e.target.value) || 2048));
+              updateSettings({ cacheLimitMb: Math.round(n) });
+            }}
+          />
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-title">{t('cache_ttl')}</div>
+          </div>
+          <input
+            className="input number-input"
+            type="number"
+            min={0}
+            max={365}
+            step={1}
+            value={settings.cacheTtlDays}
+            onChange={(e) => {
+              const n = Math.max(0, Math.min(365, Number(e.target.value) || 0));
+              updateSettings({ cacheTtlDays: Math.round(n) });
+            }}
+          />
+        </div>
+        <div className="setting-row" style={{ borderBottom: 0 }}>
+          <div className="setting-info">
+            <div className="setting-title">{t('cache_size')}</div>
+            <div className="setting-sub">
+              {(cacheStats.bytes / 1024 / 1024).toFixed(1)} MB · {cacheStats.files} files
+              {cacheMsg ? ` · ${cacheMsg}` : ''}
+            </div>
+          </div>
+          <button
+            className="btn"
+            onClick={async () => {
+              setCacheStats(await clearImageCache());
+              setCacheMsg(t('cache_cleared'));
+            }}
+          >
+            {t('cache_clear')}
+          </button>
+        </div>
       </div>
     </div>
   );

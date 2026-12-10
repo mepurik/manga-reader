@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Chapter, Manga } from './sources/types';
+import type { Chapter, Manga, Page } from './sources/types';
 import Browse from './pages/Browse';
 import Library from './pages/Library';
 import History from './pages/History';
@@ -12,14 +12,15 @@ import Profiles from './pages/Profiles';
 import Icon from './components/Icon';
 import ErrorBoundary from './components/ErrorBoundary';
 import { useStore } from './lib/store';
+import { initAllhenAuth } from './lib/allhenAuth';
 import type { I18nKey } from './lib/i18n';
 
-export type Tab = 'browse' | 'library' | 'bookmarks' | 'history' | 'stats' | 'profiles' | 'settings';
+export type Tab = 'browse' | 'hentai' | 'library' | 'bookmarks' | 'history' | 'stats' | 'profiles' | 'settings';
 
 export type View =
   | { t: 'tab' }
   | { t: 'detail'; manga: Manga }
-  | { t: 'reader'; manga: Manga; chapters: Chapter[]; index: number; page?: number };
+  | { t: 'reader'; manga: Manga; chapters: Chapter[]; index: number; page?: number; pages?: Page[] };
 
 export interface Nav {
   open(m: Manga): void;
@@ -29,6 +30,7 @@ export interface Nav {
 
 const tabs: { id: Tab; labelKey: I18nKey; icon: string }[] = [
   { id: 'browse', labelKey: 'nav_browse', icon: 'home' },
+  { id: 'hentai', labelKey: 'nav_hentai', icon: 'lock' },
   { id: 'library', labelKey: 'nav_library', icon: 'library' },
   { id: 'bookmarks', labelKey: 'nav_bookmarks', icon: 'bookmark' },
   { id: 'history', labelKey: 'nav_history', icon: 'history' },
@@ -39,12 +41,16 @@ const tabs: { id: Tab; labelKey: I18nKey; icon: string }[] = [
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('browse');
+  const [openedHentai, setOpenedHentai] = useState(false);
   const [stack, setStack] = useState<View[]>([{ t: 'tab' }]);
   const { profile, stats, settings, uiLang, updateSettings, t } = useStore();
   const mainRef = useRef<HTMLElement>(null);
+  const scrollPositions = useRef<Record<string, number>>({});
   const view = stack[stack.length - 1];
+  const shellView = view.t === 'reader' ? stack[stack.length - 2] : view;
   const todayKey = new Date().toISOString().slice(0, 10);
   const today = stats.days[todayKey];
+  useEffect(initAllhenAuth, []);
 
   useEffect(() => {
     const el = mainRef.current;
@@ -63,37 +69,71 @@ export default function App() {
     return () => el.removeEventListener('wheel', onWheel);
   }, [settings.scrollSensitivity, view.t]);
 
+  // Restore the catalog/list scroll position after returning from a title.
+  useEffect(() => {
+    if (view.t !== 'tab') return;
+    const el = mainRef.current;
+    if (!el) return;
+    const restore = () => {
+      el.scrollTop = scrollPositions.current[tab] || 0;
+    };
+    restore();
+    const raf = requestAnimationFrame(restore);
+    const t1 = window.setTimeout(restore, 60);
+    const t2 = window.setTimeout(restore, 260);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [tab, view.t]);
+
   const fmtTime = (sec: number) => {
     const m = Math.round(sec / 60);
     return m >= 60 ? `${Math.floor(m / 60)} ${t('time_h')} ${m % 60} ${t('time_m')}` : `${m} ${t('time_m')}`;
   };
 
-  const push = (v: View) => setStack((s) => [...s, v]);
+  const push = (v: View) => {
+    if (view.t === 'tab' && mainRef.current) scrollPositions.current[tab] = mainRef.current.scrollTop;
+    setStack((s) => [...s, v]);
+  };
   const nav: Nav = {
     open: (manga) => push({ t: 'detail', manga }),
-    read: (manga, chapters, index, page) => push({ t: 'reader', manga, chapters, index, page }),
+    read: (manga, chapters, index, page) => {
+      if (chapters[index]) push({ t: 'reader', manga, chapters, index, page });
+    },
     back: () => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s)),
   };
 
-  if (view.t === 'reader')
-    return (
+  const reader = view.t === 'reader' && (
       <ErrorBoundary onReset={nav.back}>
         <Reader
-          key={view.chapters[view.index].id}
+          key={JSON.stringify([view.manga.sourceId, view.manga.id, view.chapters[view.index].id, view.index])}
           manga={view.manga}
           chapters={view.chapters}
           index={view.index}
           startPage={view.page}
+          initialPages={view.pages}
           nav={nav}
-          onChapter={(i) => setStack((s) => [...s.slice(0, -1), { ...(s[s.length - 1] as any), index: i, page: undefined }])}
+          onSource={({ manga, chapters, index, pages }) => setStack((s) => {
+            if (s[s.length - 1] !== view || !chapters[index]) return s;
+            return [...s.slice(0, -1), { t: 'reader', manga, chapters, index, pages }];
+          })}
+          onChapter={(i) => setStack((s) => {
+            const current = s[s.length - 1];
+            if (current !== view || !current.chapters[i]) return s;
+            return [...s.slice(0, -1), { ...current, index: i, page: undefined, pages: undefined }];
+          })}
         />
       </ErrorBoundary>
-    );
+  );
 
   const profileInitial = (profile.name || 'U').trim().charAt(0).toUpperCase();
 
   return (
-    <div className="shell">
+    <>
+    {reader}
+    <div className="shell" style={reader ? { display: 'none' } : undefined}>
       <aside className="sidebar">
         <div className="logo">
           <svg width="32" height="32" viewBox="0 0 256 256" style={{ flexShrink: 0 }} aria-hidden>
@@ -123,15 +163,19 @@ export default function App() {
             <button
               key={x.id}
               className={'navbtn' + (tab === x.id && view.t === 'tab' ? ' active' : '')}
+              title={t(x.labelKey)}
+              aria-current={tab === x.id && view.t === 'tab' ? 'page' : undefined}
               onClick={() => {
+                if (view.t === 'tab' && mainRef.current) scrollPositions.current[tab] = mainRef.current.scrollTop;
                 setTab(x.id);
+                if (x.id === 'hentai') setOpenedHentai(true);
                 setStack([{ t: 'tab' }]);
               }}
             >
               <span className="navicon">
                 <Icon name={x.icon} />
               </span>
-              {t(x.labelKey)}
+              <span className="navlabel">{t(x.labelKey)}</span>
             </button>
           ))}
         </nav>
@@ -201,24 +245,45 @@ export default function App() {
       </aside>
 
       <main ref={mainRef} className="content">
-        <ErrorBoundary key={view.t === 'detail' ? view.manga.sourceId + view.manga.id : tab} onReset={nav.back}>
-          {view.t === 'detail' ? (
-            <Detail manga={view.manga} nav={nav} />
-          ) : (
-            <>
-              <div style={{ display: tab === 'browse' ? 'block' : 'none' }}>
-                <Browse nav={nav} />
-              </div>
-              {tab === 'library' && <Library nav={nav} />}
-              {tab === 'bookmarks' && <Bookmarks nav={nav} />}
-              {tab === 'history' && <History nav={nav} />}
-              {tab === 'stats' && <Stats />}
-              {tab === 'profiles' && <Profiles />}
-              {tab === 'settings' && <Settings />}
-            </>
+        <ErrorBoundary onReset={nav.back}>
+          {/* Keep tab content mounted while a title is open so catalogue
+              state and scroll offsets survive "back". */}
+          {shellView.t === 'detail' && (
+            <ErrorBoundary key={JSON.stringify([shellView.manga.sourceId, shellView.manga.id])} onReset={nav.back}>
+              <Detail manga={shellView.manga} nav={nav} />
+            </ErrorBoundary>
           )}
+          <div style={{ display: view.t === 'tab' ? 'block' : 'none' }}>
+            <div style={{ display: tab === 'browse' ? 'block' : 'none' }}>
+              <Browse nav={nav} active={tab === 'browse' && view.t === 'tab'} />
+            </div>
+            {openedHentai && (
+              <div style={{ display: tab === 'hentai' ? 'block' : 'none' }}>
+                <Browse nav={nav} explicit active={tab === 'hentai' && view.t === 'tab'} />
+              </div>
+            )}
+            <div style={{ display: tab === 'library' ? 'block' : 'none' }}>
+              <Library nav={nav} />
+            </div>
+            <div style={{ display: tab === 'bookmarks' ? 'block' : 'none' }}>
+              <Bookmarks nav={nav} active={tab === 'bookmarks' && view.t === 'tab'} />
+            </div>
+            <div style={{ display: tab === 'history' ? 'block' : 'none' }}>
+              <History nav={nav} />
+            </div>
+            <div style={{ display: tab === 'stats' ? 'block' : 'none' }}>
+              <Stats />
+            </div>
+            <div style={{ display: tab === 'profiles' ? 'block' : 'none' }}>
+              <Profiles />
+            </div>
+            <div style={{ display: tab === 'settings' ? 'block' : 'none' }}>
+              <Settings />
+            </div>
+          </div>
         </ErrorBoundary>
       </main>
     </div>
+    </>
   );
 }

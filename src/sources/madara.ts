@@ -1,4 +1,4 @@
-import { reqDoc, reqText } from '../lib/http';
+import { httpUrl, publicSourceDoc } from './public';
 import { GENRES, type CatalogFilter, type Chapter, type Lang, type Manga, type Page, type Source } from './types';
 
 const pickImg = (el?: Element | null): string => {
@@ -29,25 +29,41 @@ export function madaraSource(opts: {
   lang: 'ru' | 'en';
   isAdultSource?: boolean;
   isHentaiSource?: boolean;
+  archive?: string;
 }): Source {
   const ref = opts.web + '/';
+  const siteUrl = (value: string | null | undefined) => {
+    const url = httpUrl(value, ref);
+    return url?.origin === opts.web ? url.href : undefined;
+  };
+  const docFor = (url: string, extra?: Parameters<typeof publicSourceDoc>[2]) =>
+    publicSourceDoc(opts.name, url, { ...extra, headers: { Referer: ref, ...extra?.headers } });
+  const titleUrl = (id: string) => {
+    const href = siteUrl(id);
+    if (!href) throw new Error(`${opts.name}: некорректная ссылка на тайтл или главу`);
+    return href;
+  };
 
   const parseList = (doc: Document): Manga[] => {
     const cards = doc.querySelectorAll('.page-item-detail, .c-tabs-item__content, .manga__item');
     const out: Manga[] = [];
+    const seen = new Set<string>();
     cards.forEach((c) => {
       const a = c.querySelector<HTMLAnchorElement>('.post-title a, h3 a, h5 a');
       const img = c.querySelector('img');
-      if (!a?.href) return;
+      const id = siteUrl(a?.getAttribute('href'));
+      const title = a?.textContent?.trim();
+      if (!id || !title || seen.has(id)) return;
+      seen.add(id);
       const badgeText = c.textContent || '';
-      const is18 = Boolean(opts.isAdultSource || /\b(18\+|adult|mature)\b/i.test(badgeText));
+      const is18 = Boolean(opts.isAdultSource || /18\s*\+|\b(?:adult|mature)\b/i.test(badgeText));
       const isHentai = Boolean(opts.isHentaiSource || /\b(hentai)\b/i.test(badgeText));
       const rawRate = parseRating(c);
       out.push({
-        id: a.href,
+        id,
         sourceId: opts.id,
-        title: a.textContent?.trim() || 'Untitled',
-        cover: pickImg(img),
+        title,
+        cover: httpUrl(pickImg(img), ref)?.href || '',
         coverReferer: ref,
         isAdult: is18 && !isHentai,
         isHentai,
@@ -57,12 +73,12 @@ export function madaraSource(opts: {
     return out;
   };
 
-  const parseChaptersFromDoc = (doc: Document | Element): Chapter[] => {
+  const parseChaptersFromDoc = (doc: Document | Element, base: string): Chapter[] => {
     const out: Chapter[] = [];
     const seen = new Set<string>();
     doc.querySelectorAll('li.wp-manga-chapter a, .chapter-li a').forEach((a) => {
-      const href = (a as HTMLAnchorElement).href;
-      if (!href || seen.has(href)) return;
+      const href = httpUrl(a.getAttribute('href'), base)?.href;
+      if (!href || !siteUrl(href) || seen.has(href)) return;
       seen.add(href);
       const li = a.closest('li');
       const title = a.textContent?.trim() || 'Chapter';
@@ -97,7 +113,9 @@ export function madaraSource(opts: {
         chapters: 'views',
       };
       const order = orderMap[f.sort || 'popular'] || 'views';
-      let url = `${opts.web}/page/${page}/?s=&post_type=wp-manga&m_orderby=${order}`;
+      let url = opts.archive
+        ? `${opts.web}${opts.archive}${page > 1 ? `page/${page}/` : ''}?m_orderby=${order}`
+        : `${opts.web}/${page > 1 ? `page/${page}/` : ''}?s=&post_type=wp-manga&m_orderby=${order}`;
       if (f.genres?.length) {
         const g = GENRES.find((x) => x.id === f.genres![0]);
         if (g?.madara) url += `&genre[]=${encodeURIComponent(g.madara)}`;
@@ -107,51 +125,55 @@ export function madaraSource(opts: {
       } else if (f.adult === 'hide' && !opts.isAdultSource) {
         url += `&adult=0`;
       }
-      const doc = await reqDoc(url, { headers: { Referer: ref } });
-      return parseList(doc);
+      return parseList(await docFor(url));
     },
 
     async search(q: string, page = 1, f: CatalogFilter) {
       if (opts.isHentaiSource && f.hentai === 'hide') return [];
       if (opts.isAdultSource && !opts.isHentaiSource && f.adult === 'hide') return [];
-      const doc = await reqDoc(`${opts.web}/page/${page}/?s=${encodeURIComponent(q)}&post_type=wp-manga`, {
-        headers: { Referer: ref },
-      });
-      return parseList(doc);
+      const url = `${opts.web}/${page > 1 ? `page/${page}/` : ''}?s=${encodeURIComponent(q)}&post_type=wp-manga`;
+      return parseList(await docFor(url));
     },
 
     async detail(url: string) {
-      const doc = await reqDoc(url, { headers: { Referer: ref } });
-      const rawTitle = doc.querySelector('.post-title h1, .post-title h3, h1')?.textContent?.trim() || 'Untitled';
+      const doc = await docFor(titleUrl(url));
+      const rawTitle = doc.querySelector('.post-title h1, .post-title h3, h1.entry-title')?.textContent?.trim();
+      if (!rawTitle) throw new Error(`${opts.name}: карточка тайтла отсутствует`);
       const title = rawTitle.replace(/^(HOT|NEW|UP)\s+/i, '').trim();
-      const cover = pickImg(doc.querySelector('.summary_image img'));
+      const cover = httpUrl(pickImg(doc.querySelector('.summary_image img')), ref)?.href || '';
       const description =
         doc.querySelector('.summary__content, .description-summary, .manga-excerpt')?.textContent?.trim() || '';
       const author = doc.querySelector('.author-content')?.textContent?.trim();
       const tags = Array.from(doc.querySelectorAll('.genres-content a')).map((a) => a.textContent?.trim() || '');
       const rating = parseRating(doc);
-      return { id: url, sourceId: opts.id, title, cover, coverReferer: ref, description, author, tags, rating };
+      const alt = doc.querySelector('.alternative .summary-content, .alt-title')?.textContent?.trim() || '';
+      const altTitles = alt.split(/\s*[;,]\s*|\s+\/\s+/).filter(Boolean);
+      return { id: url, sourceId: opts.id, title, altTitles, cover, coverReferer: ref, description, author, tags, rating,
+        isHentai: Boolean(opts.isHentaiSource || tags.some((tag) => /\bhentai\b/i.test(tag))),
+        isAdult: opts.isAdultSource };
     },
 
-    async chapters(url: string, _lang: Lang): Promise<Chapter[]> {
-      const doc = await reqDoc(url, { headers: { Referer: ref } });
+    async chapters(url: string, lang: Lang): Promise<Chapter[]> {
+      if (lang !== 'all' && lang !== opts.lang) return [];
+      const base = titleUrl(url);
+      const doc = await docFor(base);
       const mainContainer = doc.querySelector(
         '.page-content-listing, #manga-chapters-holder, .listing-chapters_wrap, .main-col-inner',
       );
-      let out = mainContainer ? parseChaptersFromDoc(mainContainer) : [];
+      let out = mainContainer ? parseChaptersFromDoc(mainContainer, base) : [];
 
       if (out.length <= 1) {
-        const cleanUrl = url.replace(/\/?$/, '/');
+        const cleanUrl = new URL(base);
+        cleanUrl.search = '';
+        cleanUrl.hash = '';
+        cleanUrl.pathname = cleanUrl.pathname.replace(/\/?$/, '/');
         try {
-          const ajaxHtml = await reqText(`${cleanUrl}ajax/chapters/`, {
+          const ajaxDoc = await docFor(new URL('ajax/chapters/', cleanUrl).href, {
             method: 'POST',
             headers: { Referer: url, Origin: opts.web, 'X-Requested-With': 'XMLHttpRequest' },
           });
-          if (ajaxHtml && ajaxHtml.includes('wp-manga-chapter')) {
-            const ajaxDoc = new DOMParser().parseFromString(ajaxHtml, 'text/html');
-            const parsed = parseChaptersFromDoc(ajaxDoc);
-            if (parsed.length > out.length) out = parsed;
-          }
+          const parsed = parseChaptersFromDoc(ajaxDoc, base);
+          if (parsed.length > out.length) out = parsed;
         } catch {}
       }
 
@@ -162,7 +184,7 @@ export function madaraSource(opts: {
           doc.body?.className.match(/postid-(\d+)/)?.[1];
         if (postId) {
           try {
-            const ajaxHtml = await reqText(`${opts.web}/wp-admin/admin-ajax.php`, {
+            const ajaxDoc = await docFor(`${opts.web}/wp-admin/admin-ajax.php`, {
               method: 'POST',
               headers: {
                 Referer: url,
@@ -172,27 +194,23 @@ export function madaraSource(opts: {
               },
               body: `action=manga_get_chapters&manga=${encodeURIComponent(postId)}`,
             });
-            if (ajaxHtml && ajaxHtml.includes('wp-manga-chapter')) {
-              const ajaxDoc = new DOMParser().parseFromString(ajaxHtml, 'text/html');
-              const parsed = parseChaptersFromDoc(ajaxDoc);
-              if (parsed.length > out.length) out = parsed;
-            }
+            const parsed = parseChaptersFromDoc(ajaxDoc, base);
+            if (parsed.length > out.length) out = parsed;
           } catch {}
         }
       }
 
+      if (!mainContainer && !out.length) throw new Error(`${opts.name}: блок глав отсутствует`);
       return out;
     },
 
     async pages(chapterUrl: string): Promise<Page[]> {
-      const doc = await reqDoc(chapterUrl, { headers: { Referer: ref } });
+      const referer = titleUrl(chapterUrl);
+      const doc = await docFor(referer);
       const imgs = doc.querySelectorAll('.reading-content img, .page-break img');
-      const out: Page[] = [];
-      imgs.forEach((i) => {
-        const u = pickImg(i);
-        if (u) out.push({ url: u, referer: ref });
-      });
-      return out;
+      const urls = Array.from(imgs, (img) => httpUrl(pickImg(img), referer)?.href).filter(Boolean) as string[];
+      if (!urls.length) throw new Error(`${opts.name}: изображения главы недоступны`);
+      return [...new Set(urls)].map((url) => ({ url, referer }));
     },
   };
 }

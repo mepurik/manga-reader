@@ -3,6 +3,21 @@ import type { Manga, UILang } from '../sources/types';
 const DICT = {
   ru: {
     // Sidebar
+    nav_hentai: 'Хентай',
+    retry_source: 'Повторить запрос',
+    open_source_reader: 'Открыть в MangaReader',
+    reader_same_chapter: 'Читать эту главу',
+    reader_updated_chapter: 'Открыть обновлённую главу',
+    reader_chapter_failed: 'Не удалось загрузить главу',
+    reader_retry_chapter: 'Повторить загрузку',
+    reader_checking_sources: 'Ищем эту главу в других источниках…',
+    reader_no_alternatives: 'Не удалось найти эту главу с доступными страницами.',
+    anilist_metadata_unavailable: 'Карточка AniList недоступна. Ниже показаны доступные главы.',
+    replace_library_source: 'Заменить источник в библиотеке',
+    source_search_errors: 'Ошибки при поиске источников',
+    sources_not_found: 'Источники с этим тайтлом не найдены.',
+    sources_disabled: 'Включите источники для этой вкладки в настройках.',
+    saved_source_removed: 'Сохранённый источник больше не поддерживается. Ниже доступны главы найденных источников.',
     nav_browse: 'Обзор',
     nav_library: 'Библиотека',
     nav_bookmarks: 'Закладки',
@@ -36,9 +51,6 @@ const DICT = {
     adult_hide: 'Скрыть 18+',
     adult_allow: 'Разрешить 18+',
     adult_only: 'Только 18+',
-    hentai_hide: 'Скрыть хентай',
-    hentai_allow: 'Разрешить хентай',
-    hentai_only: 'Только хентай',
     lang_all: 'Все языки',
     lang_ru: 'Русский',
     lang_en: 'English',
@@ -65,6 +77,9 @@ const DICT = {
     open_downloads: 'Папка загрузок',
     btn_translate_desc: 'Перевести описание',
     btn_show_orig_desc: 'Показать оригинал',
+    anilist_characters: 'Персонажи',
+    anilist_relations: 'Связанные тайтлы',
+    anilist_meta: 'Данные: AniList',
     chapters_title: 'Главы',
     chapters_found_count: 'глав',
     read_progress: 'Прочитано',
@@ -73,6 +88,7 @@ const DICT = {
     mark_read_title: 'Отметить как прочитанную / непрочитанную',
     mark_up_to_here: 'Отметить прочитанными до этой главы',
     download_chapter: 'Скачать главу',
+    download_failed: 'Не удалось скачать главу целиком.',
     downloaded_badge: 'Скачано',
     read_badge: 'Прочитано',
     no_chapters_in_source: 'На этом сайте нет доступных глав. Выберите другой сайт выше.',
@@ -87,12 +103,10 @@ const DICT = {
     prev_ch: 'Пред. глава',
     next_ch: 'След. глава',
     loading_pages: 'Загрузка страниц...',
-    tr_off: 'Перевод: Выкл',
-    tr_ru: 'Перевод: Русский (RU)',
-    tr_en: 'Перевод: English (EN)',
-    tr_es: 'Перевод: Español (ES)',
-    tr_de: 'Перевод: Deutsch (DE)',
-    translating_page: 'OCR + перевод страницы...',
+    no_pages: 'В этой главе нет доступных страниц.',
+    page_load_error: 'Не удалось загрузить изображение страницы.',
+    finish_ch: 'Завершить главу',
+    set_auto_translate_soon: 'Автоперевод — скоро',
 
     // Library / Bookmarks / History / Stats / Profiles / Settings
     lib_empty: 'В избранном пока пусто. Откройте мангу и нажмите «В избранное».',
@@ -120,12 +134,21 @@ const DICT = {
     set_ui_lang: 'Язык интерфейса и названий тайтлов',
     set_ui_lang_desc: 'Переключает язык меню и выбирает русские либо английские названия манги',
     set_content_lang: 'Язык перевода глав в каталоге',
-    set_auto_translate: 'Автоперевод страниц манги (OCR + AI Translate)',
-    set_auto_translate_desc: 'Автоматически распознаёт текст в облачках на странице и переводит на выбранный язык',
     set_scroll_sens: 'Чувствительность прокрутки колёсика мыши',
     set_scroll_sens_desc: 'Скорость вертикального скролла в ридере и каталоге (1.0x — стандартная)',
     set_adult: 'Возрастной рейтинг 18+ (жестокость, этти, сэйнэн)',
-    set_hentai: 'Хентай (откровенный контент 18+)',
+    set_sources: 'Источники каталога',
+    set_sources_desc: 'Выберите сайты манги для поиска и отображения в каталоге',
+    set_comics: 'Исключить западные комиксы',
+    set_comics_desc: 'В каталоге останутся только манга, манхва и маньхуа',
+    source_tag_hentai: 'Хентай',
+    source_tag_adult: '18+',
+    set_allhen: 'Аккаунт AllHentai',
+    set_allhen_desc: 'Войдите в отдельном окне и обновите сессию — пароль не сохраняется',
+    allhen_login: 'Войти в AllHentai',
+    allhen_refresh: 'Обновить сессию',
+    allhen_status_on: 'Данные сессии получены. Доступ проверяется при открытии главы.',
+    allhen_status_off: 'Данные сессии не получены',
     set_mode: 'Режим чтения по умолчанию',
     set_upscale_title: 'Апскейлер и улучшение качества (Rust Engine)',
     set_upscale_desc: 'Нативная многопоточная обработка страниц на Rust и GPU-шейдеры в реальном времени.',
@@ -137,19 +160,35 @@ const DICT = {
     // Upscaler modes
     up_off_label: 'Выкл (Оригинал)',
     up_off_desc: 'Оригинальное изображение без обработки',
-    up_anime4k_label: 'Anime4K Fast (Шейдер)',
-    up_anime4k_desc: 'Мгновенная реконструкция контуров и линий на видеокарте',
-    up_lanczos_label: 'Rust Lanczos3 2x + Sharp',
-    up_lanczos_desc: 'Двукратный нативный апскейл Lanczos3 + повышение резкости на Rust',
-    up_hq_label: 'Rust Manga HQ (Денойз + 2x)',
-    up_hq_desc: 'Удаление JPEG-шакалов + контраст контуров + 2x Lanczos3 на Rust',
-    up_ink_label: 'Чистая тушь (B&W Контраст)',
-    up_ink_desc: 'Выбеливание серого фона сканов и глубокий черный цвет туши и текста',
-    up_vulkan_label: 'AI Real-ESRGAN / Waifu2x (Vulkan)',
-    up_vulkan_desc: 'Нейросетевой апскейл через Vulkan GPU (при наличии модуля в папке upscaler/)',
+    up_hq_label: 'MangaReader HQ (PNG 2x)',
+    up_hq_desc: 'Собственный Rust-движок: шумодав с сохранением линий, чистый фон и мягкая резкость. Страницы главы обрабатываются заранее.',
+
+    // Image cache
+    set_cache: 'Кэш изображений',
+    set_cache_desc: 'Обработанные страницы и исходники хранятся локально и очищаются автоматически',
+    cache_limit: 'Лимит кэша (МБ)',
+    cache_ttl: 'Срок хранения (дней, 0 — без срока)',
+    cache_size: 'Занято',
+    cache_clear: 'Очистить кэш',
+    cache_cleared: 'Кэш очищен',
   },
   en: {
     // Sidebar
+    nav_hentai: 'Hentai',
+    retry_source: 'Retry request',
+    open_source_reader: 'Open in MangaReader',
+    reader_same_chapter: 'Read this chapter',
+    reader_updated_chapter: 'Open updated chapter',
+    reader_chapter_failed: 'Could not load chapter',
+    reader_retry_chapter: 'Retry loading',
+    reader_checking_sources: 'Checking other sources for this chapter…',
+    reader_no_alternatives: 'No matching chapter with readable pages was found.',
+    anilist_metadata_unavailable: 'The AniList card is unavailable. Available chapters appear below.',
+    replace_library_source: 'Replace source in library',
+    source_search_errors: 'Source lookup errors',
+    sources_not_found: 'No source matches this title.',
+    sources_disabled: 'Enable sources for this tab in Settings.',
+    saved_source_removed: 'The saved source has been retired. You can read from the matching sources below.',
     nav_browse: 'Browse',
     nav_library: 'Library',
     nav_bookmarks: 'Bookmarks',
@@ -183,9 +222,6 @@ const DICT = {
     adult_hide: 'Hide 18+',
     adult_allow: 'Allow 18+',
     adult_only: 'Only 18+',
-    hentai_hide: 'Hide Hentai',
-    hentai_allow: 'Allow Hentai',
-    hentai_only: 'Only Hentai',
     lang_all: 'All Languages',
     lang_ru: 'Russian',
     lang_en: 'English',
@@ -212,6 +248,9 @@ const DICT = {
     open_downloads: 'Downloads Folder',
     btn_translate_desc: 'Translate Description',
     btn_show_orig_desc: 'Show Original',
+    anilist_characters: 'Characters',
+    anilist_relations: 'Related titles',
+    anilist_meta: 'Metadata: AniList',
     chapters_title: 'Chapters',
     chapters_found_count: 'chapters',
     read_progress: 'Read',
@@ -220,6 +259,7 @@ const DICT = {
     mark_read_title: 'Toggle chapter read status',
     mark_up_to_here: 'Mark previous chapters as read',
     download_chapter: 'Download chapter',
+    download_failed: 'Could not download the complete chapter.',
     downloaded_badge: 'Downloaded',
     read_badge: 'Read',
     no_chapters_in_source: 'No chapters found on this source. Switch to another site above.',
@@ -234,12 +274,10 @@ const DICT = {
     prev_ch: 'Prev Ch.',
     next_ch: 'Next Ch.',
     loading_pages: 'Loading pages...',
-    tr_off: 'Translate: Off',
-    tr_ru: 'Translate: Russian (RU)',
-    tr_en: 'Translate: English (EN)',
-    tr_es: 'Translate: Español (ES)',
-    tr_de: 'Translate: Deutsch (DE)',
-    translating_page: 'OCR + translating page...',
+    no_pages: 'This chapter has no available pages.',
+    page_load_error: 'Could not load the page image.',
+    finish_ch: 'Finish chapter',
+    set_auto_translate_soon: 'Auto-translate — coming soon',
 
     // Library / Bookmarks / History / Stats / Profiles / Settings
     lib_empty: 'Your library is empty. Open any title and click "Add to Library".',
@@ -267,12 +305,21 @@ const DICT = {
     set_ui_lang: 'Interface & Title Language',
     set_ui_lang_desc: 'Switches the interface language and prefers Russian or English manga titles',
     set_content_lang: 'Chapter Translation Language',
-    set_auto_translate: 'Auto-Translate Manga Pages (OCR + AI Translate)',
-    set_auto_translate_desc: 'Detects speech bubble text on pages and translates it into the selected language',
     set_scroll_sens: 'Mouse Wheel Scroll Sensitivity',
     set_scroll_sens_desc: 'Vertical scroll speed multiplier in the reader and catalog (1.0x is default)',
     set_adult: '18+ Mature Rating (violence, ecchi, seinen 18+)',
-    set_hentai: 'Hentai (explicit 18+ content)',
+    set_sources: 'Catalog sources',
+    set_sources_desc: 'Select manga sources to search and browse in the catalog',
+    set_comics: 'Hide Western comics',
+    set_comics_desc: 'Keep only manga, manhwa and manhua in the catalog',
+    source_tag_hentai: 'Hentai',
+    source_tag_adult: '18+',
+    set_allhen: 'AllHentai account',
+    set_allhen_desc: 'Log in in a separate window and refresh the session — no password is stored',
+    allhen_login: 'Log in to AllHentai',
+    allhen_refresh: 'Refresh session',
+    allhen_status_on: 'Session data received. Access is checked when you open a chapter.',
+    allhen_status_off: 'No session data received',
     set_mode: 'Default Reading Mode',
     set_upscale_title: 'Image Upscaler & Enhancement (Rust Engine)',
     set_upscale_desc: 'Native multi-threaded Rust image processing and real-time GPU shaders.',
@@ -284,16 +331,17 @@ const DICT = {
     // Upscaler modes
     up_off_label: 'Off (Original)',
     up_off_desc: 'Original image without processing',
-    up_anime4k_label: 'Anime4K Fast (Shader)',
-    up_anime4k_desc: 'Instant line & contour reconstruction shader on GPU',
-    up_lanczos_label: 'Rust Lanczos3 2x + Sharp',
-    up_lanczos_desc: '2x native Lanczos3 upscale + contour sharpening in Rust',
-    up_hq_label: 'Rust Manga HQ (Denoise + 2x)',
-    up_hq_desc: 'JPEG artifact removal + edge contrast + 2x Lanczos3 in Rust',
-    up_ink_label: 'Pure Ink (B&W Contrast)',
-    up_ink_desc: 'Whitens gray scan paper and deepens black ink and text',
-    up_vulkan_label: 'AI Real-ESRGAN / Waifu2x (Vulkan)',
-    up_vulkan_desc: 'Neural GPU upscale via Vulkan (when binary is placed in upscaler/)',
+    up_hq_label: 'MangaReader HQ (PNG 2x)',
+    up_hq_desc: 'Custom Rust engine: edge-preserving denoise, clean background and gentle sharpening. Chapter pages are preprocessed ahead of reading.',
+
+    // Image cache
+    set_cache: 'Image cache',
+    set_cache_desc: 'Processed pages and originals are stored locally and cleaned up automatically',
+    cache_limit: 'Cache limit (MB)',
+    cache_ttl: 'Keep for (days, 0 = forever)',
+    cache_size: 'Used',
+    cache_clear: 'Clear cache',
+    cache_cleared: 'Cache cleared',
   },
 } as const;
 
@@ -304,31 +352,64 @@ export function tr(lang: UILang, key: I18nKey): string {
 }
 
 const hasCyrillic = (s: string) => /[а-яёА-ЯЁ]/.test(s);
+const hasLatin = (s: string) => /[a-zA-Z]/.test(s);
 const hasCJK = (s: string) => /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uac00-\ud7af]/.test(s);
-const hasLatin = (s: string) => /[a-zA-Z]{2,}/.test(s);
 
 export function getDisplayTitle(m: Manga, uiLang: UILang): string {
-  const candidates: string[] = [];
-  if (m.title) candidates.push(m.title);
+  const rawList: string[] = [];
+  const add = (s?: string | null) => {
+    if (!s || typeof s !== 'string') return;
+    const t = s.trim();
+    if (!t) return;
+    rawList.push(t);
+    // Expand composite titles like "Russian / English" or "English (Russian)"
+    if (t.includes('/') || t.includes('|')) {
+      t.split(/[/|]/).forEach((part) => {
+        const p = part.trim();
+        if (p.length >= 2) rawList.push(p);
+      });
+    }
+    const paren = t.match(/^(.+?)\s*[(（](.+?)[)）]$/);
+    if (paren) {
+      if (paren[1]?.trim()) rawList.push(paren[1].trim());
+      if (paren[2]?.trim()) rawList.push(paren[2].trim());
+    }
+  };
+
+  add(m.title);
   if (Array.isArray(m.altTitles)) {
-    for (const a of m.altTitles) if (a && typeof a === 'string') candidates.push(a);
+    for (const a of m.altTitles) add(a);
   }
   if (Array.isArray(m.variants)) {
     for (const v of m.variants) {
-      if (v.title) candidates.push(v.title);
+      add(v.title);
       if (Array.isArray(v.altTitles)) {
-        for (const a of v.altTitles) if (a && typeof a === 'string') candidates.push(a);
+        for (const a of v.altTitles) add(a);
       }
     }
   }
 
+  const candidates = Array.from(new Set(rawList));
+
   if (uiLang === 'ru') {
-    const cyr = candidates.find((c) => hasCyrillic(c));
-    if (cyr) return cyr;
+    // 1. Pure Cyrillic / Cyrillic without Latin
+    const pureCyr = candidates.find((c) => hasCyrillic(c) && !hasLatin(c));
+    if (pureCyr) return pureCyr;
+    // 2. Any with Cyrillic
+    const anyCyr = candidates.find((c) => hasCyrillic(c));
+    if (anyCyr) return anyCyr;
   } else {
-    const eng = candidates.find((c) => hasLatin(c) && !hasCyrillic(c) && !hasCJK(c));
-    if (eng) return eng;
+    // 1. Pure Latin (English / Romaji), no Cyrillic and no CJK
+    const pureEng = candidates.find((c) => hasLatin(c) && !hasCyrillic(c) && !hasCJK(c));
+    if (pureEng) return pureEng;
+    // 2. Latin with no Cyrillic (e.g. Romaji with macrons, fullwidth tildes, or English with subtitles)
+    const latinNoCyr = candidates.find((c) => hasLatin(c) && !hasCyrillic(c));
+    if (latinNoCyr) return latinNoCyr;
+    // 3. Any without Cyrillic
+    const noCyr = candidates.find((c) => !hasCyrillic(c));
+    if (noCyr) return noCyr;
   }
+
   return m.title || candidates[0] || '';
 }
 

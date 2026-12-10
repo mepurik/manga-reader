@@ -1,5 +1,7 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../lib/store';
+import { catalogSources } from '../sources';
+import type { Manga } from '../sources/types';
 import Icon from '../components/Icon';
 
 function resizeImageToDataUrl(file: File, maxSize = 160): Promise<string> {
@@ -29,12 +31,47 @@ function resizeImageToDataUrl(file: File, maxSize = 160): Promise<string> {
 }
 
 export default function Profiles() {
-  const { profiles, profile, switchProfile, addProfile, updateProfileAvatar, deleteProfile, t } = useStore();
+  const { profiles, profile, switchProfile, addProfile, updateProfileAvatar, deleteProfile, importLibrary, uiLang, t } = useStore();
   const [name, setName] = useState('');
   const [newAvatar, setNewAvatar] = useState<string | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const editFileRef = useRef<HTMLInputElement>(null);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [accountSource, setAccountSource] = useState('mangalib');
+  const [candidates, setCandidates] = useState<Manga[]>([]);
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [accountMessage, setAccountMessage] = useState('');
+
+  useEffect(() => {
+    const onResult = (event: Event) => {
+      try {
+        const raw = (event as CustomEvent).detail;
+        const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (result.sourceId !== accountSource || !Array.isArray(result.items)) return;
+        const items = result.items.filter((m: any) =>
+          m?.sourceId === accountSource && typeof m.id === 'string' &&
+          typeof m.title === 'string' && typeof m.cover === 'string',
+        ) as Manga[];
+        setCandidates(items);
+        setChosen(new Set(items.map((m) => m.id)));
+        setAccountMessage(items.length
+          ? (uiLang === 'ru' ? `Найдено на открытой странице: ${items.length}` : `Found on the open page: ${items.length}`)
+          : (uiLang === 'ru' ? 'На открытой странице тайтлы не найдены. Перейдите в библиотеку аккаунта и повторите.' : 'No titles found. Open your account library and try again.'));
+      } catch {
+        setAccountMessage(uiLang === 'ru' ? 'Не удалось прочитать страницу аккаунта.' : 'Could not read the account page.');
+      }
+    };
+    window.addEventListener('account-page-result', onResult);
+    return () => window.removeEventListener('account-page-result', onResult);
+  }, [accountSource, uiLang]);
+
+  const accountAction = (action: string) => {
+    if (!window.ipc) {
+      setAccountMessage(uiLang === 'ru' ? 'Импорт доступен в Windows-приложении.' : 'Import is available in the Windows app.');
+      return;
+    }
+    window.ipc.postMessage(JSON.stringify({ action, sourceId: accountSource }));
+  };
 
   const onPickNewFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -160,6 +197,52 @@ export default function Profiles() {
             </div>
           );
         })}
+      </div>
+
+      <div className="panel" style={{ marginTop: 20 }}>
+        <h3>{uiLang === 'ru' ? 'Перенос библиотеки с сайтов' : 'Import a site library'}</h3>
+        <p className="muted">
+          {uiLang === 'ru'
+            ? 'Откройте сайт, войдите в аккаунт и перейдите на страницу своей библиотеки. Затем считайте открытые тайтлы и проверьте список перед импортом.'
+            : 'Open a site, sign in, and go to your library page. Read the visible titles and review them before importing.'}
+        </p>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <select className="select" value={accountSource} onChange={(e) => {
+            setAccountSource(e.target.value);
+            setCandidates([]);
+            setAccountMessage('');
+          }}>
+            {catalogSources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+          <button className="btn" onClick={() => accountAction('open-account')}>
+            {uiLang === 'ru' ? 'Открыть сайт и войти' : 'Open site and sign in'}
+          </button>
+          <button className="btn" onClick={() => accountAction('read-account-page')}>
+            {uiLang === 'ru' ? 'Считать открытую страницу' : 'Read the open page'}
+          </button>
+        </div>
+        {accountMessage && <p className="muted">{accountMessage}</p>}
+        {candidates.length > 0 && <>
+          <div style={{ maxHeight: 300, overflowY: 'auto', marginTop: 12 }}>
+            {candidates.map((m) => <label key={m.id} className="row" style={{ gap: 8, padding: 5 }}>
+              <input type="checkbox" checked={chosen.has(m.id)} onChange={() => setChosen((old) => {
+                const next = new Set(old);
+                if (next.has(m.id)) next.delete(m.id); else next.add(m.id);
+                return next;
+              })} />
+              <span>{m.title}</span>
+              <span className="muted">{m.sourceId}:{m.id}</span>
+            </label>)}
+          </div>
+          <button className="btn primary" onClick={() => {
+            const selected = candidates.filter((m) => chosen.has(m.id));
+            importLibrary(selected);
+            setAccountMessage(uiLang === 'ru' ? `Добавлено в библиотеку: ${selected.length}` : `Added to library: ${selected.length}`);
+            setCandidates([]);
+          }}>
+            {uiLang === 'ru' ? `Импортировать выбранные (${chosen.size})` : `Import selected (${chosen.size})`}
+          </button>
+        </>}
       </div>
     </div>
   );

@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use rust_embed::Embed;
 use http::{header, Response, StatusCode};
 use image::{
-    codecs::jpeg::JpegEncoder,
+    codecs::png::PngEncoder,
     imageops::{self, FilterType},
-    DynamicImage, ImageBuffer, Rgb, RgbImage,
+    ColorType, ImageBuffer, ImageEncoder, RgbImage,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -13,35 +14,161 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     env,
-    fs::{self, File},
-    io::{Read, Write},
+    fs,
+    io::{BufWriter, Cursor, Read, Write},
     net::{SocketAddr, ToSocketAddrs},
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
-    time::Duration,
+    sync::{Mutex, OnceLock, RwLock},
+    time::{Duration, SystemTime},
 };
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
     window::{Icon, Theme, WindowBuilder},
 };
 use url::Url;
-use windows::{
-    core::HSTRING,
-    Globalization::Language,
-    Graphics::Imaging::BitmapDecoder,
-    Media::Ocr::OcrEngine,
-    Storage::{FileAccessMode, StorageFile},
-};
 use wry::{RequestAsyncResponder, WebViewBuilder};
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const MANGADEX_UA: &str = "MangaReader/1.0 (https://mangadex.org)";
+const APP_ORIGIN: &str = "http://app.localhost";
+const MAX_IMAGE_BYTES: u64 = 35 * 1024 * 1024;
+static DOWNLOAD_PUBLISH: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy)]
+struct CacheConfig {
+    limit_mb: u64,
+    ttl_days: u64,
+}
+
+static CACHE_CONFIG: OnceLock<RwLock<CacheConfig>> = OnceLock::new();
+
+fn cache_config() -> &'static RwLock<CacheConfig> {
+    CACHE_CONFIG.get_or_init(|| {
+        RwLock::new(CacheConfig {
+            limit_mb: 2048,
+            ttl_days: 7,
+        })
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheConfigPayload {
+    limit_mb: u64,
+    ttl_days: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareChapterPayload {
+    pages: Vec<DownloadPageItem>,
+    upscale: String,
+}
+
+enum AppEvent {
+    OpenSourceReader(String, String),
+    OpenAccount(String),
+    ReadAccountPage(String),
+    ReadAccountCookies(String),
+    AccountPageResult(String),
+}
+
+fn account_site(source: &str) -> Option<&'static str> {
+    match source {
+        "mangalib" => Some("https://mangalib.me/"),
+        "remanga" => Some("https://remanga.org/"),
+        "mangadex" => Some("https://mangadex.org/"),
+        "inkstory" => Some("https://inkstory.net/"),
+        "telemanga" => Some("https://telemanga.me/"),
+        "comx" => Some("https://com-x.life/"),
+        "readmanga" => Some("https://1.readmanga.club/"),
+        "slashlib" => Some("https://v2.slashlib.me/"),
+        "hentailib" => Some("https://hentailib.me/"),
+        "manhwatop" => Some("https://manhwatop.com/"),
+        "mangaclash" => Some("https://toonclash.com/"),
+        "toonily" => Some("https://toonily.com/"),
+        "allhen" => Some("https://20.allhen.online/"),
+        _ => None,
+    }
+}
+
+fn source_reader_url(source: &str, value: &str) -> Option<Url> {
+    let origin = if source == "mangabuff" {
+        "https://mangabuff.ru/"
+    } else if source == "mangastreak" {
+        "https://mangastreak.com/"
+    } else {
+        account_site(source)?
+    };
+    let expected = http_url(origin)?;
+    let url = http_url(value)?;
+    (url.scheme() == "https" && url.origin() == expected.origin()).then_some(url)
+}
+
+#[cfg(test)]
+mod reader_window_tests {
+    use super::source_reader_url;
+
+    #[test]
+    fn only_a_registered_https_origin_can_open_a_reader() {
+        assert!(source_reader_url("comx", "https://com-x.life/reader/73/22").is_some());
+        assert!(source_reader_url("mangabuff", "https://mangabuff.ru/manga/ecuba-i/1/1").is_some());
+        for url in [
+            "http://com-x.life/",
+            "https://com-x.life:444/",
+            "https://com-x.life.evil.test/",
+            "https://evil.test/",
+            "https://user@com-x.life/",
+            "file:///C:/test",
+        ] {
+            assert!(source_reader_url("comx", url).is_none());
+        }
+        assert!(source_reader_url("unregistered", "https://com-x.life/").is_none());
+    }
+}
+
+fn account_page_script(source: &str) -> String {
+    let source_json = serde_json::to_string(source).unwrap_or_default();
+    format!(r#"(() => {{
+      const sourceId = {source_json};
+      const paths = {{
+        mangalib: /^\/(?:ru\/)?manga\/([^/?#]+)/,
+        slashlib: /^\/(?:ru\/)?manga\/([^/?#]+)/
+        ,hentailib: /^\/(?:ru\/)?manga\/([^/?#]+)/,
+        remanga: /^\/(?:manga|titles)\/([^/?#]+)/,
+        mangadex: /^\/title\/([0-9a-f-]{{36}})/i,
+        inkstory: /^\/content\/([^/?#]+)/,
+        telemanga: /^\/manga\/([^/?#]+)/,
+        comx: /^\/(\d+-.+\.html)$/,
+        readmanga: /^\/([^/?#]+__A[0-9a-f]+)/i,
+        manhwatop: /^\/manga\/([^/?#]+)/,
+        mangaclash: /^\/manga\/([^/?#]+)/,
+        toonily: /^\/manga\/([^/?#]+)/
+      }};
+      const pattern = paths[sourceId];
+      const items = [];
+      const seen = new Set();
+      for (const a of document.querySelectorAll('a[href]')) {{
+        const u = new URL(a.href, location.href);
+        if (u.host !== location.host) continue;
+        const match = u.pathname.match(pattern);
+        if (!match || seen.has(match[1])) continue;
+        const img = a.querySelector('img');
+        if (!img) continue;
+        const title = (img?.alt || a.textContent || '').replace(/^Обложка\s+/i, '').trim();
+        if (!title || title.length > 180) continue;
+        seen.add(match[1]);
+        items.push({{ id: match[1], sourceId, title, cover: img?.currentSrc || img?.src || '' }});
+      }}
+      return {{ sourceId, page: location.href, items }};
+    }})()"#)
+}
 
 #[derive(Deserialize, Default)]
 struct ProxyOpts {
@@ -60,6 +187,7 @@ struct ProxyPayload {
 struct DownloadPageItem {
     url: String,
     referer: Option<String>,
+    cookie: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,42 +210,6 @@ struct DownloadChapterResponse {
 #[derive(Deserialize)]
 struct OpenFolderPayload {
     path: String,
-}
-
-#[derive(Deserialize)]
-struct TranslateTextPayload {
-    text: String,
-    target_lang: String,
-}
-
-#[derive(Serialize)]
-struct TranslateTextResponse {
-    ok: bool,
-    translated: String,
-}
-
-#[derive(Deserialize)]
-struct TranslatePagePayload {
-    url: String,
-    referer: Option<String>,
-    target_lang: String,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct TranslatedBubble {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    original: String,
-    translated: String,
-}
-
-#[derive(Serialize)]
-struct TranslatePageResponse {
-    ok: bool,
-    bubbles: Vec<TranslatedBubble>,
-    error: Option<String>,
 }
 
 fn render_window_icon(_size: u32) -> Option<Icon> {
@@ -182,7 +274,9 @@ fn curl_fetch(
     let mut cmd = Command::new("curl.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
     // Note `-g` (--globoff) so URLs with `[]` brackets (e.g. site_id[]=1, order[relevance]=desc) work!
-    cmd.args(["-g", "-s", "-S", "-L", "--compressed", "--max-time", "20", "-X", method]);
+    cmd.args(["-q", "-g", "-s", "-S", "-L", "--compressed", "--max-time", "20", "--max-filesize"]);
+    cmd.arg(MAX_IMAGE_BYTES.to_string());
+    cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https", "-X", method]);
 
     if use_lan_interface {
         if let Some(ip) = detect_physical_lan_ip() {
@@ -197,8 +291,11 @@ fn curl_fetch(
         cmd.args(["--data-raw", b]);
     }
 
-    cmd.args(["-w", "\n__HTTP_STATUS__:%{http_code}", target_url]);
+    cmd.args(["-w", "\n__HTTP_STATUS__:%{http_code}", "--", target_url]);
     let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let raw = out.stdout;
     let marker = b"\n__HTTP_STATUS__:";
     if let Some(pos) = raw.windows(marker.len()).rposition(|w| w == marker) {
@@ -224,6 +321,71 @@ fn cache_dir() -> &'static PathBuf {
     })
 }
 
+fn cache_entries() -> Vec<(PathBuf, u64, SystemTime)> {
+    let dir = cache_dir();
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !matches!(path.extension().and_then(|ext| ext.to_str()), Some("raw" | "png")) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    out.push((path, meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cache_stats() -> (u64, usize) {
+    let entries = cache_entries();
+    (entries.iter().map(|e| e.1).sum(), entries.len())
+}
+
+fn cache_cleanup(limit_mb: u64, ttl_days: u64) -> (u64, usize) {
+    let now = SystemTime::now();
+    let mut entries = cache_entries();
+    let mut freed = 0u64;
+    let mut removed = 0usize;
+
+    if ttl_days > 0 {
+        let max_age = Duration::from_secs(ttl_days.saturating_mul(86_400));
+        entries.retain(|(path, len, modified)| {
+            let expired = now
+                .duration_since(*modified)
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+            if expired && fs::remove_file(path).is_ok() {
+                freed += len;
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    let limit = limit_mb.saturating_mul(1024 * 1024);
+    let mut total: u64 = entries.iter().map(|e| e.1).sum();
+    if total > limit {
+        entries.sort_by_key(|e| e.2);
+        for (path, len, _) in entries {
+            if total <= limit {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                freed += len;
+                removed += 1;
+            }
+        }
+    }
+    (freed, removed)
+}
+
 fn downloads_dir() -> PathBuf {
     let base = env::var_os("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Downloads"))
@@ -242,35 +404,27 @@ fn sanitize_filename(name: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let shortened: String = cleaned.trim_matches([' ', '.']).chars().take(90).collect();
+    let trimmed = shortened.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+        });
     if trimmed.is_empty() {
         "Manga".to_string()
+    } else if reserved {
+        format!("_{trimmed}")
     } else {
-        trimmed.chars().take(90).collect()
+        trimmed.to_string()
     }
 }
 
-fn dist_dir() -> PathBuf {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let p1 = parent.join("dist");
-            if p1.join("index.html").exists() {
-                return p1;
-            }
-            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
-                let p2 = root.join("dist");
-                if p2.join("index.html").exists() {
-                    return p2;
-                }
-            }
-        }
-    }
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("dist");
-    if cwd.join("index.html").exists() {
-        return cwd;
-    }
-    PathBuf::from(r"C:\Users\spruitys\manga-reader-rust\dist")
-}
+
+// Embedded UI assets — compiled into the binary at build time
+#[derive(Embed)]
+#[folder = "dist/"]
+struct Asset;
 
 fn hash_key(s: &str) -> String {
     let mut h = Sha256::new();
@@ -278,21 +432,7 @@ fn hash_key(s: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn guess_mime(path_or_url: &str, bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 12 {
-        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            return "image/jpeg";
-        }
-        if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-            return "image/png";
-        }
-        if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            return "image/webp";
-        }
-        if bytes.starts_with(b"GIF8") {
-            return "image/gif";
-        }
-    }
+fn asset_mime(path_or_url: &str) -> &'static str {
     let lower = path_or_url.to_ascii_lowercase();
     if lower.ends_with(".html") {
         "text/html; charset=utf-8"
@@ -315,7 +455,45 @@ fn guess_mime(path_or_url: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
-fn fetch_bytes(target_url: &str, referer: Option<&str>) -> Result<Vec<u8>, String> {
+fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    use image::ImageFormat;
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Jpeg => Some(("image/jpeg", "jpg")),
+        ImageFormat::Png => Some(("image/png", "png")),
+        ImageFormat::WebP => Some(("image/webp", "webp")),
+        ImageFormat::Gif => Some(("image/gif", "gif")),
+        ImageFormat::Avif => Some(("image/avif", "avif")),
+        ImageFormat::Bmp => Some(("image/bmp", "bmp")),
+        ImageFormat::Ico => Some(("image/x-icon", "ico")),
+        _ => None,
+    }
+}
+
+fn http_url(value: &str) -> Option<Url> {
+    Url::parse(value).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn is_app_url(value: &str) -> bool {
+    http_url(value).is_some_and(|url| url.origin().ascii_serialization() == APP_ORIGIN)
+}
+
+fn is_account_url(source: &str, value: &str) -> bool {
+    let expected = account_site(source).and_then(http_url);
+    match (expected, http_url(value)) {
+        (Some(expected), Some(url)) => expected.origin() == url.origin(),
+        _ => false,
+    }
+}
+
+fn fetch_bytes(target_url: &str, referer: Option<&str>, cookie: Option<&str>) -> Result<Vec<u8>, String> {
+    if http_url(target_url).is_none() {
+        return Err("Invalid image URL".to_string());
+    }
     let is_md = target_url.contains("mangadex.org") || target_url.contains("mangadex.network");
     let ua = if is_md { MANGADEX_UA } else { CHROME_UA };
     let mut req = http_agent()
@@ -332,6 +510,12 @@ fn fetch_bytes(target_url: &str, referer: Option<&str>) -> Result<Vec<u8>, Strin
         ),
     ];
 
+    // Some hosts (e.g. AllHentai) require the logged-in session for image URLs.
+    let cookie = cookie.filter(|s| !s.is_empty());
+    if let Some(c) = cookie {
+        req = req.set("Cookie", c);
+    }
+
     if !is_md {
         if let Some(r) = referer.filter(|s| !s.is_empty()) {
             req = req.set("Referer", r);
@@ -341,23 +525,30 @@ fn fetch_bytes(target_url: &str, referer: Option<&str>) -> Result<Vec<u8>, Strin
 
     match req.call() {
         Ok(resp) => {
+            let status = resp.status();
             let mut buf = Vec::with_capacity(256 * 1024);
             resp.into_reader()
-                .take(35 * 1024 * 1024)
+                .take(MAX_IMAGE_BYTES + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| e.to_string())?;
+            if !((200..300).contains(&status) && buf.len() as u64 <= MAX_IMAGE_BYTES && image_type(&buf).is_some()) {
+                return Err("Invalid or oversized image".to_string());
+            }
             Ok(buf)
         }
         Err(_) => {
+            if cookie.is_some() {
+                return Err("Authenticated image fetch failed".to_string());
+            }
             let is_ru = target_url.contains("remanga") || target_url.contains("re-manga");
             if let Some((code, b)) = curl_fetch(target_url, "GET", &hdrs, None, is_ru) {
-                if (200..300).contains(&code) && !b.is_empty() {
+                if (200..300).contains(&code) && b.len() as u64 <= MAX_IMAGE_BYTES && image_type(&b).is_some() {
                     return Ok(b);
                 }
             }
             if is_ru {
                 if let Some((code, b)) = curl_fetch(target_url, "GET", &hdrs, None, false) {
-                    if (200..300).contains(&code) && !b.is_empty() {
+                    if (200..300).contains(&code) && b.len() as u64 <= MAX_IMAGE_BYTES && image_type(&b).is_some() {
                         return Ok(b);
                     }
                 }
@@ -367,522 +558,311 @@ fn fetch_bytes(target_url: &str, referer: Option<&str>) -> Result<Vec<u8>, Strin
     }
 }
 
-// ============================================================================
-// NATIVE WINDOWS OCR + GOOGLE TRANSLATE ENGINE FOR MANGA
-// ============================================================================
+fn luma_at(src: &[u8], idx: usize) -> f32 {
+    src[idx] as f32 * 0.299 + src[idx + 1] as f32 * 0.587 + src[idx + 2] as f32 * 0.114
+}
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
+/// Edge-preserving 5x5 bilateral filter applied to a manga page.
+fn manga_denoise(img: &RgbImage) -> RgbImage {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 8 || h < 8 {
+        return img.clone();
+    }
+    let src = img.as_raw();
+    let mut dst = vec![0u8; src.len()];
+    const R: isize = 2;
+    let range_sigma = 26.0f32;
+    let mut spatial = [[0.0f32; 5]; 5];
+    for dy in -R..=R {
+        for dx in -R..=R {
+            let d2 = (dx * dx + dy * dy) as f32;
+            spatial[(dy + R) as usize][(dx + R) as usize] = (-d2 / 2.0).exp();
+        }
+    }
+
+    dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
+        for x in 0..w {
+            let idx = (y * w + x) * 3;
+            let center = luma_at(src, idx);
+            let (mut sr, mut sg, mut sb, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for dy in -R..=R {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                for dx in -R..=R {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= w as isize {
+                        continue;
+                    }
+                    let nidx = (ny as usize * w + nx as usize) * 3;
+                    let dl = luma_at(src, nidx) - center;
+                    let range_w = (-(dl * dl) / (2.0 * range_sigma * range_sigma)).exp();
+                    let weight = spatial[(dy + R) as usize][(dx + R) as usize] * range_w;
+                    sr += src[nidx] as f32 * weight;
+                    sg += src[nidx + 1] as f32 * weight;
+                    sb += src[nidx + 2] as f32 * weight;
+                    wsum += weight;
+                }
+            }
+            if wsum > 0.0 {
+                out_row[x * 3] = (sr / wsum).round().clamp(0.0, 255.0) as u8;
+                out_row[x * 3 + 1] = (sg / wsum).round().clamp(0.0, 255.0) as u8;
+                out_row[x * 3 + 2] = (sb / wsum).round().clamp(0.0, 255.0) as u8;
+            } else {
+                out_row[x * 3..x * 3 + 3].copy_from_slice(&src[idx..idx + 3]);
+            }
+        }
+    });
+    ImageBuffer::from_raw(w as u32, h as u32, dst).unwrap_or_else(|| img.clone())
+}
+
+fn box_blur_luma(luma: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let mut horizontal = vec![0.0f32; w * h];
+    for y in 0..h {
+        let mut sum = 0.0f32;
+        for x in 0..=(radius.min(w - 1)) {
+            sum += luma[y * w + x];
+        }
+        let mut count = radius.min(w - 1) + 1;
+        for x in 0..w {
+            horizontal[y * w + x] = sum / count as f32;
+            let add = x + radius + 1;
+            let remove = x as isize - radius as isize;
+            if add < w {
+                sum += luma[y * w + add];
+                count += 1;
+            }
+            if remove >= 0 {
+                sum -= luma[y * w + remove as usize];
+                count -= 1;
+            }
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for x in 0..w {
+        let mut sum = 0.0f32;
+        for y in 0..=(radius.min(h - 1)) {
+            sum += horizontal[y * w + x];
+        }
+        let mut count = radius.min(h - 1) + 1;
+        for y in 0..h {
+            out[y * w + x] = sum / count as f32;
+            let add = y + radius + 1;
+            let remove = y as isize - radius as isize;
+            if add < h {
+                sum += horizontal[add * w + x];
+                count += 1;
+            }
+            if remove >= 0 {
+                sum -= horizontal[remove as usize * w + x];
+                count -= 1;
+            }
         }
     }
     out
 }
 
-fn google_translate_text(text: &str, target_lang: &str) -> Result<String, String> {
-    if text.trim().is_empty() {
-        return Ok(String::new());
+/// Flatten gray paper toward white without touching dark ink strokes.
+fn normalize_paper(img: &RgbImage) -> RgbImage {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 8 || h < 8 {
+        return img.clone();
     }
-    let tl = if target_lang.is_empty() { "ru" } else { target_lang };
-    let api_url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&q={}",
-        url_encode(tl),
-        url_encode(text)
-    );
+    let src = img.as_raw();
+    let luma: Vec<f32> = (0..w * h).map(|i| luma_at(src, i * 3)).collect();
+    let bg = box_blur_luma(&luma, w, h, 18);
+    let mut values: Vec<u8> = bg.iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect();
+    values.sort_unstable();
+    let percentile = values[values.len() * 85 / 100] as f32;
+    let target = percentile.clamp(236.0, 250.0);
 
-    let resp_str = match http_agent().get(&api_url).set("User-Agent", CHROME_UA).call() {
-        Ok(resp) => resp.into_string().map_err(|e| e.to_string())?,
-        Err(_) => {
-            let hdrs = vec![("User-Agent".to_string(), CHROME_UA.to_string())];
-            let (_, bytes) = curl_fetch(&api_url, "GET", &hdrs, None, false)
-                .ok_or_else(|| "Translation network error".to_string())?;
-            String::from_utf8_lossy(&bytes).to_string()
-        }
-    };
-
-    let val: serde_json::Value = serde_json::from_str(&resp_str).map_err(|e| e.to_string())?;
-    let mut result = String::new();
-    if let Some(arr) = val.get(0).and_then(|v| v.as_array()) {
-        for seg in arr {
-            if let Some(chunk) = seg.get(0).and_then(|v| v.as_str()) {
-                result.push_str(chunk);
-            }
-        }
-    }
-    if result.is_empty() {
-        Ok(text.to_string())
-    } else {
-        Ok(result)
-    }
-}
-
-#[derive(Clone)]
-struct RawOcrLine {
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    text: String,
-}
-
-fn ocr_and_translate_page(target_url: &str, referer: Option<&str>, target_lang: &str) -> Result<Vec<TranslatedBubble>, String> {
-    let raw_hash = hash_key(target_url);
-    let tr_cache_path = cache_dir().join(format!("{raw_hash}_tr_{target_lang}.json"));
-
-    if let Ok(cached_json) = fs::read_to_string(&tr_cache_path) {
-        if let Ok(bubbles) = serde_json::from_str::<Vec<TranslatedBubble>>(&cached_json) {
-            return Ok(bubbles);
-        }
-    }
-
-    let raw_bytes = get_or_fetch_page_bytes(target_url, referer, "off")?;
-    let decoded = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
-    let rgb = decoded.to_rgb8();
-    let img_w = rgb.width().max(1) as f32;
-    let img_h = rgb.height().max(1) as f32;
-
-    // Save temporary JPEG for WinRT BitmapDecoder
-    let tmp_jpg = cache_dir().join(format!("{raw_hash}_ocr_tmp.jpg"));
-    if !tmp_jpg.exists() {
-        let jpg_bytes = encode_jpeg(&rgb, 90)?;
-        fs::write(&tmp_jpg, jpg_bytes).map_err(|e| e.to_string())?;
-    }
-
-    // Choose OCR recognizer language:
-    // If translating INTO Russian (or Spanish/German/etc.), source manga is usually English -> use en-US OCR;
-    // If translating INTO English, try en-US first or ru if Russian text is present.
-    let ocr_lang_tag = if target_lang == "en" { "ru" } else { "en-US" };
-
-    let run_winrt_ocr = |lang_tag: &str| -> Result<Vec<RawOcrLine>, String> {
-        let path_hstr = HSTRING::from(tmp_jpg.as_os_str());
-        let file = StorageFile::GetFileFromPathAsync(&path_hstr)
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
-        let stream = file
-            .OpenAsync(FileAccessMode::Read)
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
-        let decoder = BitmapDecoder::CreateAsync(&stream)
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
-        let bitmap = decoder
-            .GetSoftwareBitmapAsync()
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
-
-        let lang = Language::CreateLanguage(&HSTRING::from(lang_tag)).map_err(|e| e.to_string())?;
-        let engine = OcrEngine::TryCreateFromLanguage(&lang)
-            .or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages())
-            .map_err(|e| e.to_string())?;
-
-        let ocr_res = engine
-            .RecognizeAsync(&bitmap)
-            .map_err(|e| e.to_string())?
-            .get()
-            .map_err(|e| e.to_string())?;
-
-        let lines = ocr_res.Lines().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for line in lines {
-            let text = line.Text().map_err(|e| e.to_string())?.to_string();
-            let clean = text.trim().to_string();
-            if clean.len() < 2 {
-                continue;
-            }
-            let words = line.Words().map_err(|e| e.to_string())?;
-            let mut min_x = f32::MAX;
-            let mut min_y = f32::MAX;
-            let mut max_x = 0.0f32;
-            let mut max_y = 0.0f32;
-            for w in words {
-                if let Ok(r) = w.BoundingRect() {
-                    min_x = min_x.min(r.X);
-                    min_y = min_y.min(r.Y);
-                    max_x = max_x.max(r.X + r.Width);
-                    max_y = max_y.max(r.Y + r.Height);
+    let mut dst = src.to_vec();
+    dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
+        for x in 0..w {
+            let i = y * w + x;
+            let bright = luma[i] > bg[i] - 34.0;
+            if bright {
+                let delta = ((target - bg[i]) * 0.5).clamp(-12.0, 28.0);
+                for c in 0..3 {
+                    let v = src[i * 3 + c] as f32 + delta;
+                    out_row[x * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
                 }
-            }
-            if max_x > min_x && max_y > min_y {
-                out.push(RawOcrLine {
-                    x1: min_x,
-                    y1: min_y,
-                    x2: max_x,
-                    y2: max_y,
-                    text: clean,
-                });
+            } else {
+                out_row[x * 3..x * 3 + 3].copy_from_slice(&src[i * 3..i * 3 + 3]);
             }
         }
-        Ok(out)
-    };
-
-    let mut raw_lines = run_winrt_ocr(ocr_lang_tag).unwrap_or_default();
-    if raw_lines.is_empty() && ocr_lang_tag != "en-US" {
-        raw_lines = run_winrt_ocr("en-US").unwrap_or_default();
-    }
-    let _ = fs::remove_file(&tmp_jpg);
-
-    if raw_lines.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Sort lines top-to-bottom
-    raw_lines.sort_by(|a, b| a.y1.partial_cmp(&b.y1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Group nearby lines into unified speech bubbles
-    let mut groups: Vec<RawOcrLine> = Vec::new();
-    for line in raw_lines {
-        let line_h = (line.y2 - line.y1).max(8.0);
-        let line_cx = (line.x1 + line.x2) * 0.5;
-        let mut merged = false;
-
-        for g in groups.iter_mut().rev() {
-            let g_cx = (g.x1 + g.x2) * 0.5;
-            let g_w = (g.x2 - g.x1).max(20.0);
-            let line_w = (line.x2 - line.x1).max(20.0);
-            let max_w = g_w.max(line_w);
-            let v_gap = line.y1 - g.y2;
-
-            // If vertically adjacent within 1.8x line height and horizontally aligned within speech bubble width
-            if v_gap >= -line_h * 0.6 && v_gap <= line_h * 1.85 && (line_cx - g_cx).abs() <= max_w * 0.72 {
-                g.x1 = g.x1.min(line.x1);
-                g.y1 = g.y1.min(line.y1);
-                g.x2 = g.x2.max(line.x2);
-                g.y2 = g.y2.max(line.y2);
-                g.text.push(' ');
-                g.text.push_str(&line.text);
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            groups.push(line);
-        }
-    }
-
-    // Filter out tiny noise (single numbers/symbols)
-    groups.retain(|g| g.text.chars().any(|c| c.is_alphabetic()) && g.text.len() >= 2);
-    if groups.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Batch translate all bubbles in a single request using newline separator
-    let combined = groups
-        .iter()
-        .map(|g| g.text.replace('\n', " "))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let translated_all = google_translate_text(&combined, target_lang)?;
-    let trans_lines: Vec<&str> = translated_all.split('\n').collect();
-
-    let mut bubbles = Vec::with_capacity(groups.len());
-    for (i, g) in groups.into_iter().enumerate() {
-        let tr_text = trans_lines
-            .get(i)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| google_translate_text(&g.text, target_lang).unwrap_or_else(|_| g.text.clone()));
-
-        // Convert to percentage (0..100) with slight padding so bubble covers original text cleanly
-        let pad_x = 0.8;
-        let pad_y = 0.4;
-        let x = ((g.x1 / img_w) * 100.0 - pad_x).clamp(0.0, 98.0);
-        let y = ((g.y1 / img_h) * 100.0 - pad_y).clamp(0.0, 98.0);
-        let w = (((g.x2 - g.x1) / img_w) * 100.0 + pad_x * 2.0).clamp(4.0, 100.0 - x);
-        let h = (((g.y2 - g.y1) / img_h) * 100.0 + pad_y * 2.0).clamp(1.8, 100.0 - y);
-
-        bubbles.push(TranslatedBubble {
-            x,
-            y,
-            w,
-            h,
-            original: g.text,
-            translated: tr_text,
-        });
-    }
-
-    if let Ok(json_str) = serde_json::to_string(&bubbles) {
-        let _ = fs::write(&tr_cache_path, json_str);
-    }
-
-    Ok(bubbles)
+    });
+    ImageBuffer::from_raw(w as u32, h as u32, dst).unwrap_or_else(|| img.clone())
 }
 
-// ============================================================================
-// NATIVE RUST MANGA UPSCALER ENGINE
-// ============================================================================
-
-fn bilateral_denoise_rgb(img: &RgbImage, threshold: i32) -> RgbImage {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
+/// Gentle luma-only unsharp with a threshold, so noise is not amplified.
+fn manga_sharpen(img: &RgbImage) -> RgbImage {
+    let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 4 || h < 4 {
         return img.clone();
     }
     let src = img.as_raw();
-    let mut dst = vec![0u8; src.len()];
-
-    dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, row_out)| {
-        if y == 0 || y + 1 >= h {
-            let start = y * w * 3;
-            row_out.copy_from_slice(&src[start..start + w * 3]);
-            return;
-        }
+    let luma: Vec<f32> = (0..w * h).map(|i| luma_at(src, i * 3)).collect();
+    let blur = box_blur_luma(&luma, w, h, 1);
+    let mut dst = src.to_vec();
+    dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
         for x in 0..w {
-            let idx = (y * w + x) * 3;
-            if x == 0 || x + 1 >= w {
-                row_out[x * 3] = src[idx];
-                row_out[x * 3 + 1] = src[idx + 1];
-                row_out[x * 3 + 2] = src[idx + 2];
-                continue;
+            let i = y * w + x;
+            let diff = luma[i] - blur[i];
+            let amount = if diff.abs() > 2.5 { 0.62 } else { 0.0 };
+            let delta = diff * amount;
+            for c in 0..3 {
+                let v = src[i * 3 + c] as f32 + delta;
+                out_row[x * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
             }
-            let r0 = src[idx] as i32;
-            let g0 = src[idx + 1] as i32;
-            let b0 = src[idx + 2] as i32;
-
-            let mut sr = r0 * 4;
-            let mut sg = g0 * 4;
-            let mut sb = b0 * 4;
-            let mut wsum = 4;
-
-            for dy in [-1isize, 0, 1] {
-                for dx in [-1isize, 0, 1] {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let ny = (y as isize + dy) as usize;
-                    let nx = (x as isize + dx) as usize;
-                    let nidx = (ny * w + nx) * 3;
-                    let nr = src[nidx] as i32;
-                    let ng = src[nidx + 1] as i32;
-                    let nb = src[nidx + 2] as i32;
-
-                    let diff = (nr - r0).abs().max((ng - g0).abs()).max((nb - b0).abs());
-                    if diff <= threshold {
-                        let weight = if dx == 0 || dy == 0 { 2 } else { 1 };
-                        sr += nr * weight;
-                        sg += ng * weight;
-                        sb += nb * weight;
-                        wsum += weight;
-                    }
-                }
-            }
-
-            row_out[x * 3] = (sr / wsum).clamp(0, 255) as u8;
-            row_out[x * 3 + 1] = (sg / wsum).clamp(0, 255) as u8;
-            row_out[x * 3 + 2] = (sb / wsum).clamp(0, 255) as u8;
         }
     });
-
     ImageBuffer::from_raw(w as u32, h as u32, dst).unwrap_or_else(|| img.clone())
 }
 
-fn ink_contrast_rgb(img: &RgbImage) -> RgbImage {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    let src = img.as_raw();
-    let mut dst = vec![0u8; src.len()];
-
-    dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, row_out)| {
-        let row_in = &src[y * w * 3..(y + 1) * w * 3];
-        for x in 0..w {
-            let r = row_in[x * 3] as i32;
-            let g = row_in[x * 3 + 1] as i32;
-            let b = row_in[x * 3 + 2] as i32;
-
-            let max_c = r.max(g).max(b);
-            let min_c = r.min(g).min(b);
-            let sat = max_c - min_c;
-
-            if sat <= 24 {
-                let lum = (r * 77 + g * 150 + b * 29) >> 8;
-                let norm = ((lum - 42) * 255 / (220 - 42)).clamp(0, 255) as u8;
-                row_out[x * 3] = norm;
-                row_out[x * 3 + 1] = norm;
-                row_out[x * 3 + 2] = norm;
-            } else {
-                let boost = |c: i32| ((c - 128) * 112 / 100 + 128).clamp(0, 255) as u8;
-                row_out[x * 3] = boost(r);
-                row_out[x * 3 + 1] = boost(g);
-                row_out[x * 3 + 2] = boost(b);
-            }
-        }
-    });
-
-    ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(w as u32, h as u32, dst).unwrap_or_else(|| img.clone())
-}
-
-fn target_dimensions(w: u32, h: u32, scale: f32, max_w: u32) -> (u32, u32) {
-    if w >= max_w {
-        return (w, h);
+fn upscale_image_rust(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let rgb = decoded.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_000_000 {
+        return Err("Image dimensions exceed upscale limits".to_string());
     }
-    let nw = ((w as f32 * scale).round() as u32).min(max_w);
-    let ratio = nw as f32 / w.max(1) as f32;
-    let nh = (h as f32 * ratio).round() as u32;
-    (nw.max(1), nh.max(1))
-}
 
-fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((rgb.width() * rgb.height()) as usize);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
-    enc.encode_image(rgb).map_err(|e| e.to_string())?;
+    // Exact 2x where possible; cap very tall pages to keep PNG cache sane.
+    let max_side = 3200u32;
+    let scale = if w.max(h) * 2 > max_side {
+        max_side as f32 / w.max(h) as f32
+    } else {
+        2.0
+    };
+    let nw = (w as f32 * scale).round().max(1.0) as u32;
+    let nh = (h as f32 * scale).round().max(1.0) as u32;
+
+    let denoised = manga_denoise(&rgb);
+    let cleaned = normalize_paper(&denoised);
+    let resized = imageops::resize(&cleaned, nw, nh, FilterType::Lanczos3);
+    let processed = manga_sharpen(&resized);
+
+    let mut out = Vec::with_capacity((nw as usize) * (nh as usize) * 3);
+    PngEncoder::new(&mut out)
+        .write_image(processed.as_raw(), nw, nh, ColorType::Rgb8.into())
+        .map_err(|e| e.to_string())?;
     Ok(out)
 }
 
-fn find_vulkan_upscaler() -> Option<(PathBuf, bool)> {
-    let candidates = [
-        ("upscaler/realesrgan-ncnn-vulkan.exe", true),
-        ("upscaler/waifu2x-ncnn-vulkan.exe", false),
-    ];
-    for (rel, is_esrgan) in candidates {
-        let p1 = PathBuf::from(rel);
-        if p1.exists() {
-            return Some((p1, is_esrgan));
-        }
-        if let Ok(exe) = env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let p2 = dir.join(rel);
-                if p2.exists() {
-                    return Some((p2, is_esrgan));
-                }
-            }
-        }
-    }
-    None
+fn write_cache_image(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(cache_dir())?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
 }
 
-fn upscale_image_rust(raw_bytes: &[u8], mode: &str, cache_key: &str) -> Result<Vec<u8>, String> {
-    if mode == "ai_vulkan" {
-        if let Some((bin_path, is_esrgan)) = find_vulkan_upscaler() {
-            let in_file = cache_dir().join(format!("{cache_key}_in.jpg"));
-            let out_file = cache_dir().join(format!("{cache_key}_vulkan.png"));
-            if fs::write(&in_file, raw_bytes).is_ok() {
-                let mut cmd = Command::new(&bin_path);
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                if is_esrgan {
-                    cmd.args([
-                        "-i",
-                        in_file.to_str().unwrap_or(""),
-                        "-o",
-                        out_file.to_str().unwrap_or(""),
-                        "-n",
-                        "realesrgan-x4plus-anime",
-                        "-s",
-                        "2",
-                    ]);
-                } else {
-                    cmd.args([
-                        "-i",
-                        in_file.to_str().unwrap_or(""),
-                        "-o",
-                        out_file.to_str().unwrap_or(""),
-                        "-n",
-                        "2",
-                        "-s",
-                        "2",
-                    ]);
-                }
-                if let Ok(status) = cmd.status() {
-                    let _ = fs::remove_file(&in_file);
-                    if status.success() {
-                        if let Ok(bytes) = fs::read(&out_file) {
-                            let _ = fs::remove_file(&out_file);
-                            return Ok(bytes);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let decoded = image::load_from_memory(raw_bytes).map_err(|e| e.to_string())?;
-    let rgb = decoded.to_rgb8();
-    let (w, h) = (rgb.width(), rgb.height());
-    let max_w = if h > 4000 { 1650 } else { 2100 };
-
-    let processed: RgbImage = match mode {
-        "rust_lanczos" => {
-            let (nw, nh) = target_dimensions(w, h, 1.85, max_w);
-            let resized = if (nw, nh) != (w, h) {
-                imageops::resize(&rgb, nw, nh, FilterType::Lanczos3)
-            } else {
-                rgb
-            };
-            imageops::unsharpen(&resized, 1.15, 4)
-        }
-        "rust_ink" => {
-            let denoised = bilateral_denoise_rgb(&rgb, 14);
-            let inked = ink_contrast_rgb(&denoised);
-            let (nw, nh) = target_dimensions(w, h, 1.75, max_w);
-            let resized = if (nw, nh) != (w, h) {
-                imageops::resize(&inked, nw, nh, FilterType::Lanczos3)
-            } else {
-                inked
-            };
-            imageops::unsharpen(&resized, 1.45, 5)
-        }
-        _ => {
-            let denoised = bilateral_denoise_rgb(&rgb, 15);
-            let (nw, nh) = target_dimensions(w, h, 1.85, max_w);
-            let resized = if (nw, nh) != (w, h) {
-                imageops::resize(&denoised, nw, nh, FilterType::Lanczos3)
-            } else {
-                denoised
-            };
-            let contrasted = DynamicImage::ImageRgb8(resized).adjust_contrast(7.5).to_rgb8();
-            imageops::unsharpen(&contrasted, 1.35, 3)
-        }
-    };
-
-    encode_jpeg(&processed, 92)
-}
-
-fn get_or_fetch_page_bytes(target_url: &str, referer: Option<&str>, up_mode: &str) -> Result<Vec<u8>, String> {
-    let raw_hash = hash_key(target_url);
+fn get_or_fetch_page_bytes(
+    target_url: &str,
+    referer: Option<&str>,
+    up_mode: &str,
+    cookie: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    // Include the session in the cache key: a guest response (block page) must
+    // never be reused after the user logs in.
+    let cache_key = serde_json::json!([target_url, referer.unwrap_or(""), cookie.unwrap_or(""), "v3"]).to_string();
+    let raw_hash = hash_key(&cache_key);
     let raw_cache_path = cache_dir().join(format!("{raw_hash}.raw"));
-    let needs_rust_upscale = matches!(
-        up_mode,
-        "rust_lanczos" | "rust_manga_hq" | "rust_ink" | "ai_vulkan"
-    );
+    let needs_rust_upscale = up_mode == "rust_manga_hq";
     let up_cache_path = if needs_rust_upscale {
-        Some(cache_dir().join(format!("{raw_hash}_{up_mode}.jpg")))
+        Some(cache_dir().join(format!("{raw_hash}_hq3.png")))
     } else {
         None
     };
 
     if let Some(ref up_path) = up_cache_path {
         if let Ok(cached_up) = fs::read(up_path) {
-            if !cached_up.is_empty() {
+            if image_type(&cached_up).is_some() {
                 return Ok(cached_up);
             }
         }
     }
 
     let raw_bytes = match fs::read(&raw_cache_path) {
-        Ok(b) if !b.is_empty() => b,
+        Ok(b) if image_type(&b).is_some() => b,
         _ => {
-            let b = fetch_bytes(target_url, referer)?;
-            let _ = fs::write(&raw_cache_path, &b);
+            let b = fetch_bytes(target_url, referer, cookie)?;
+            let _ = write_cache_image(&raw_cache_path, &b);
             b
         }
     };
 
     if needs_rust_upscale {
-        if let Ok(up_bytes) = upscale_image_rust(&raw_bytes, up_mode, &raw_hash) {
+        if let Ok(up_bytes) = upscale_image_rust(&raw_bytes) {
             if let Some(ref up_path) = up_cache_path {
-                let _ = fs::write(up_path, &up_bytes);
+                let _ = write_cache_image(up_path, &up_bytes);
             }
             return Ok(up_bytes);
         }
     }
 
     Ok(raw_bytes)
+}
+
+fn download_chapter(payload: DownloadChapterPayload) -> Result<DownloadChapterResponse, Box<dyn std::error::Error>> {
+    if payload.pages.is_empty() {
+        return Err("Chapter has no pages".into());
+    }
+
+    let manga_dir = downloads_dir().join(sanitize_filename(&payload.manga_title));
+    fs::create_dir_all(&manga_dir)?;
+    let stage = tempfile::Builder::new().prefix(".partial-").tempdir_in(&manga_dir)?;
+    let pages_dir = stage.path().join("pages");
+    let archive = stage.path().join("chapter.cbz");
+    fs::create_dir(&pages_dir)?;
+    let mut zip = ZipWriter::new(BufWriter::new(fs::File::create(&archive)?));
+    let zip_opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+    let upscale = payload.upscale.as_deref().unwrap_or("off");
+    let width = payload.pages.len().to_string().len().max(3);
+
+    for (index, page) in payload.pages.iter().enumerate() {
+        let number = index + 1;
+        let bytes = get_or_fetch_page_bytes(&page.url, page.referer.as_deref(), upscale, page.cookie.as_deref())
+            .map_err(|error| format!("Page {number}: {error}"))?;
+        let (_, ext) = image_type(&bytes).ok_or("Unsupported image format")?;
+        let name = format!("{number:0width$}.{ext}");
+        fs::write(pages_dir.join(&name), &bytes)?;
+        zip.start_file(&name, zip_opts)?;
+        zip.write_all(&bytes)?;
+    }
+    zip.finish()?.into_inner()?.sync_all()?;
+
+    let _publish = DOWNLOAD_PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    let chapter = sanitize_filename(&payload.chapter_title);
+    let (dir, cbz) = (1..)
+        .map(|index| {
+            let name = if index == 1 { chapter.clone() } else { format!("{chapter} ({index})") };
+            (manga_dir.join(&name), manga_dir.join(format!("{name}.cbz")))
+        })
+        .find(|(dir, cbz)| !dir.exists() && !cbz.exists())
+        .ok_or("No available destination")?;
+    fs::rename(&pages_dir, &dir)?;
+    if let Err(error) = fs::rename(&archive, &cbz) {
+        let _ = fs::rename(&dir, &pages_dir);
+        return Err(error.into());
+    }
+
+    Ok(DownloadChapterResponse {
+        ok: true,
+        dir: dir.to_string_lossy().into_owned(),
+        cbz: cbz.to_string_lossy().into_owned(),
+        count: payload.pages.len(),
+        error: None,
+    })
 }
 
 // ============================================================================
@@ -892,29 +872,23 @@ fn get_or_fetch_page_bytes(target_url: &str, referer: Option<&str>, up_mode: &st
 fn handle_app_request(req: http::Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let uri_path = req.uri().path().trim_start_matches('/');
     let rel = if uri_path.is_empty() { "index.html" } else { uri_path };
-    let base = dist_dir();
-    let file_path = base.join(rel);
 
-    let final_path = if file_path.is_file() {
-        file_path
-    } else {
-        base.join("index.html")
-    };
+    let asset = Asset::get(rel);
 
-    match fs::read(&final_path) {
-        Ok(bytes) => {
-            let mime = guess_mime(&final_path.to_string_lossy(), &bytes);
+    match asset {
+        Some(file) => {
+            let mime = asset_mime(rel);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Cow::Owned(bytes))
+                .body(Cow::Owned(file.data.into_owned()))
                 .unwrap()
         }
-        Err(e) => Response::builder()
+        None => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Cow::Owned(format!("File not found: {e}").into_bytes()))
+            .body(Cow::Borrowed(b"Not found" as &[u8]))
             .unwrap(),
     }
 }
@@ -923,7 +897,7 @@ fn json_ok_response<T: Serialize>(val: &T) -> Response<Cow<'static, [u8]>> {
     let bytes = serde_json::to_vec(val).unwrap_or_default();
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, APP_ORIGIN)
         .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "x-upstream-status")
         .header("x-upstream-status", "200")
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -931,11 +905,26 @@ fn json_ok_response<T: Serialize>(val: &T) -> Response<Cow<'static, [u8]>> {
         .unwrap()
 }
 
+fn proxy_response(status: u16, body: Vec<u8>) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, APP_ORIGIN)
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "x-upstream-status")
+        .header("x-upstream-status", status.to_string())
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Owned(if matches!(status, 204 | 205 | 304) { Vec::new() } else { body }))
+        .unwrap()
+}
+
 fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncResponder) {
+    if req.headers().get(header::ORIGIN).and_then(|value| value.to_str().ok()) != Some(APP_ORIGIN) {
+        responder.respond(proxy_response(403, Vec::new()));
+        return;
+    }
     if req.method() == http::Method::OPTIONS {
         let resp = Response::builder()
             .status(StatusCode::NO_CONTENT)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, APP_ORIGIN)
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
             .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
             .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "x-upstream-status")
@@ -946,150 +935,119 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
     }
 
     let path = req.uri().path().to_string();
+    let expected = if path == "/cache-stats" { http::Method::GET } else { http::Method::POST };
+    if req.method() != expected {
+        responder.respond(proxy_response(405, Vec::new()));
+        return;
+    }
     let body_bytes = req.into_body();
 
     rayon::spawn(move || {
-        if path.ends_with("/translate-text") {
-            if let Ok(payload) = serde_json::from_slice::<TranslateTextPayload>(&body_bytes) {
-                match google_translate_text(&payload.text, &payload.target_lang) {
-                    Ok(translated) => {
-                        responder.respond(json_ok_response(&TranslateTextResponse { ok: true, translated }));
-                    }
-                    Err(_) => {
-                        responder.respond(json_ok_response(&TranslateTextResponse {
-                            ok: false,
-                            translated: payload.text,
-                        }));
-                    }
+        if path == "/configure-cache" {
+            if let Ok(cfg) = serde_json::from_slice::<CacheConfigPayload>(&body_bytes) {
+                let limit = cfg.limit_mb.clamp(500, 10_000);
+                let ttl = cfg.ttl_days.min(365);
+                if let Ok(mut guard) = cache_config().write() {
+                    *guard = CacheConfig { limit_mb: limit, ttl_days: ttl };
                 }
+                let (freed, files) = cache_cleanup(limit, ttl);
+                responder.respond(json_ok_response(&serde_json::json!({
+                    "ok": true, "freed": freed, "files": files
+                })));
                 return;
             }
         }
 
-        if path.ends_with("/translate-page") {
-            if let Ok(payload) = serde_json::from_slice::<TranslatePagePayload>(&body_bytes) {
-                match ocr_and_translate_page(&payload.url, payload.referer.as_deref(), &payload.target_lang) {
-                    Ok(bubbles) => {
-                        responder.respond(json_ok_response(&TranslatePageResponse {
-                            ok: true,
-                            bubbles,
-                            error: None,
-                        }));
+        if path == "/cache-stats" {
+            let (bytes, files) = cache_stats();
+            responder.respond(json_ok_response(&serde_json::json!({ "bytes": bytes, "files": files })));
+            return;
+        }
+
+        if path == "/clear-cache" {
+            cache_cleanup(0, 0);
+            let (bytes, files) = cache_stats();
+            responder.respond(json_ok_response(&serde_json::json!({ "bytes": bytes, "files": files })));
+            return;
+        }
+
+        if path == "/prepare-chapter" {
+            if let Ok(payload) = serde_json::from_slice::<PrepareChapterPayload>(&body_bytes) {
+                let total = payload.pages.len();
+                rayon::spawn(move || {
+                    for page in payload.pages {
+                        let _ = get_or_fetch_page_bytes(
+                            &page.url,
+                            page.referer.as_deref(),
+                            &payload.upscale,
+                            page.cookie.as_deref(),
+                        );
                     }
-                    Err(e) => {
-                        responder.respond(json_ok_response(&TranslatePageResponse {
-                            ok: false,
-                            bubbles: Vec::new(),
-                            error: Some(e),
-                        }));
-                    }
-                }
+                    let cfg = *cache_config().read().unwrap_or_else(|e| e.into_inner());
+                    let _ = cache_cleanup(cfg.limit_mb, cfg.ttl_days);
+                    responder.respond(json_ok_response(&serde_json::json!({
+                        "ok": true, "total": total
+                    })));
+                });
                 return;
             }
         }
 
-        if path.ends_with("/download-chapter") {
-            let parsed: Result<DownloadChapterPayload, _> = serde_json::from_slice(&body_bytes);
-            let Ok(payload) = parsed else {
-                responder.respond(json_ok_response(&DownloadChapterResponse {
+        if path == "/download-chapter" {
+            let result = serde_json::from_slice::<DownloadChapterPayload>(&body_bytes)
+                .map_err(Box::<dyn std::error::Error>::from)
+                .and_then(download_chapter);
+            responder.respond(json_ok_response(&result.unwrap_or_else(|error| {
+                DownloadChapterResponse {
                     ok: false,
                     dir: String::new(),
                     cbz: String::new(),
                     count: 0,
-                    error: Some("Invalid JSON payload".to_string()),
-                }));
-                return;
-            };
-
-            let manga_dir = downloads_dir().join(sanitize_filename(&payload.manga_title));
-            let chap_name = sanitize_filename(&payload.chapter_title);
-            let chap_dir = manga_dir.join(&chap_name);
-            let _ = fs::create_dir_all(&chap_dir);
-
-            let up_mode = payload.upscale.unwrap_or_else(|| "off".to_string());
-            let fetched: Vec<(usize, Vec<u8>)> = payload
-                .pages
-                .par_iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    get_or_fetch_page_bytes(&p.url, p.referer.as_deref(), &up_mode)
-                        .ok()
-                        .map(|b| (i + 1, b))
-                })
-                .collect();
-
-            let cbz_path = manga_dir.join(format!("{chap_name}.cbz"));
-            let mut zip_writer = File::create(&cbz_path).ok().map(ZipWriter::new);
-            let zip_opts = FileOptions::default().compression_method(CompressionMethod::Stored);
-
-            let mut saved_count = 0usize;
-            for (idx, bytes) in fetched {
-                let ext = match guess_mime("", &bytes) {
-                    "image/png" => "png",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    _ => "jpg",
-                };
-                let fname = format!("{idx:03}.{ext}");
-                let fpath = chap_dir.join(&fname);
-                if fs::write(&fpath, &bytes).is_ok() {
-                    saved_count += 1;
+                    error: Some(error.to_string()),
                 }
-                if let Some(ref mut zw) = zip_writer {
-                    if zw.start_file(&fname, zip_opts).is_ok() {
-                        let _ = zw.write_all(&bytes);
-                    }
-                }
-            }
-            if let Some(mut zw) = zip_writer {
-                let _ = zw.finish();
-            }
-
-            responder.respond(json_ok_response(&DownloadChapterResponse {
-                ok: saved_count > 0,
-                dir: chap_dir.to_string_lossy().to_string(),
-                cbz: cbz_path.to_string_lossy().to_string(),
-                count: saved_count,
-                error: if saved_count == 0 {
-                    Some("Failed to download pages".to_string())
-                } else {
-                    None
-                },
-            }));
+            })));
             return;
         }
 
-        if path.ends_with("/open-folder") {
+        if path == "/open-folder" {
+            let root = downloads_dir();
             if let Ok(payload) = serde_json::from_slice::<OpenFolderPayload>(&body_bytes) {
                 let target = if payload.path.is_empty() {
-                    downloads_dir()
+                    root.clone()
                 } else {
                     PathBuf::from(&payload.path)
                 };
-                let _ = Command::new("explorer.exe").arg(target).spawn();
+                if let (Ok(root), Ok(resolved)) = (root.canonicalize(), target.canonicalize()) {
+                    if resolved.starts_with(root) && resolved.is_dir() {
+                        let ok = Command::new("explorer.exe").arg(target).spawn().is_ok();
+                        responder.respond(json_ok_response(&serde_json::json!({ "ok": ok })));
+                        return;
+                    }
+                }
             }
-            responder.respond(json_ok_response(&serde_json::json!({ "ok": true })));
+            responder.respond(proxy_response(400, b"Invalid downloads folder".to_vec()));
             return;
         }
 
+        if path != "/proxy" {
+            responder.respond(proxy_response(400, b"Invalid request".to_vec()));
+            return;
+        }
         let parsed: Result<ProxyPayload, _> = serde_json::from_slice(&body_bytes);
         let payload = match parsed {
             Ok(p) => p,
             Err(e) => {
-                let resp = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "x-upstream-status")
-                    .header("x-upstream-status", "400")
-                    .body(Cow::Owned(format!("Invalid proxy JSON: {e}").into_bytes()))
-                    .unwrap();
-                responder.respond(resp);
+                responder.respond(proxy_response(400, format!("Invalid proxy JSON: {e}").into_bytes()));
                 return;
             }
         };
 
         let opts = payload.opts.unwrap_or_default();
         let method = opts.method.unwrap_or_else(|| "GET".to_string()).to_uppercase();
+        if http_url(&payload.url).is_none() || http::Method::from_bytes(method.as_bytes()).is_err() {
+            responder.respond(proxy_response(400, b"Invalid upstream request".to_vec()));
+            return;
+        }
         let is_md = payload.url.contains("mangadex.org") || payload.url.contains("mangadex.network");
         let is_remanga = payload.url.contains("remanga.org") || payload.url.contains("re-manga.org");
         let ua = if is_md { MANGADEX_UA } else { CHROME_UA };
@@ -1112,6 +1070,7 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
             ),
         ];
 
+        let mut has_credentials = false;
         if let Some(hdrs) = opts.headers {
             for (k, v) in hdrs {
                 if is_md {
@@ -1121,6 +1080,10 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
                     }
                 }
                 ureq_req = ureq_req.set(&k, &v);
+                if k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization") {
+                    has_credentials = true;
+                    continue;
+                }
                 curl_headers.push((k, v));
             }
         }
@@ -1146,7 +1109,7 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
             Err(ureq::Error::Transport(t)) => (502, format!("Transport error: {t}").into_bytes()),
         };
 
-        if status_code == 403 || status_code == 502 || status_code == 503 {
+        if !has_credentials && matches!(status_code, 403 | 502 | 503) {
             if let Some((c_code, c_bytes)) = curl_fetch(
                 &payload.url,
                 &method,
@@ -1175,15 +1138,12 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
             }
         }
 
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "x-upstream-status")
-            .header("x-upstream-status", status_code.to_string())
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Cow::Owned(resp_bytes))
-            .unwrap();
-        responder.respond(resp);
+        // Keep upstream HTTP errors in the header to avoid browser redirects.
+        let mut response = proxy_response(200, resp_bytes);
+        if let Ok(status) = header::HeaderValue::from_str(&status_code.to_string()) {
+            response.headers_mut().insert("x-upstream-status", status);
+        }
+        responder.respond(response);
     });
 }
 
@@ -1204,12 +1164,14 @@ fn handle_mimg_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespond
         let mut target_url = String::new();
         let mut referer = String::new();
         let mut up_mode = String::from("off");
+        let mut cookie = String::new();
 
         for (k, v) in url_obj.query_pairs() {
             match k.as_ref() {
                 "u" => target_url = v.into_owned(),
                 "r" => referer = v.into_owned(),
                 "up" => up_mode = v.into_owned(),
+                "c" => cookie = v.into_owned(),
                 _ => {}
             }
         }
@@ -1224,15 +1186,15 @@ fn handle_mimg_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespond
             return;
         }
 
-        match get_or_fetch_page_bytes(&target_url, Some(&referer), &up_mode) {
+        match get_or_fetch_page_bytes(&target_url, Some(&referer), &up_mode, Some(&cookie)) {
             Ok(final_bytes) => {
-                let mime = guess_mime(&target_url, &final_bytes);
+                let mime = image_type(&final_bytes).map_or("application/octet-stream", |(mime, _)| mime);
                 responder.respond(
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, mime)
                         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .header(header::CACHE_CONTROL, "public, max-age=86400")
+                        .header(header::CACHE_CONTROL, "no-store")
                         .body(Cow::Owned(final_bytes))
                         .unwrap(),
                 );
@@ -1253,7 +1215,10 @@ fn handle_mimg_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespond
 fn main() -> wry::Result<()> {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(6).build_global();
 
-    let event_loop = EventLoop::new();
+    let event_loop: EventLoop<AppEvent> = EventLoopBuilder::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let account_proxy = event_loop.create_proxy();
+    let _ = cache_cleanup(2048, 7);
     let window = WindowBuilder::new()
         .with_title("MangaReader")
         .with_window_icon(render_window_icon(64))
@@ -1263,8 +1228,42 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .expect("Failed to create window");
 
-    let _webview = WebViewBuilder::new()
+    let webview = WebViewBuilder::new()
         .with_initialization_script("window.__RUST_BACKEND__ = true;")
+        .with_navigation_handler(|url| is_app_url(&url))
+        .with_new_window_req_handler(|value| {
+            if let Some(url) = http_url(&value) {
+                if url.scheme() == "https" && url.host_str() == Some("anilist.co") {
+                    let _ = Command::new("explorer.exe").arg(url.as_str()).spawn();
+                }
+            }
+            false
+        })
+        .with_ipc_handler(move |req| {
+            if !is_app_url(&req.uri().to_string()) {
+                return;
+            }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(req.body()) {
+                if let (Some(action), Some(source)) = (
+                    value.get("action").and_then(|v| v.as_str()),
+                    value.get("sourceId").and_then(|v| v.as_str()),
+                ) {
+                    if action != "open-source-reader" && account_site(source).is_none() { return; }
+                    let event = match action {
+                        "open-source-reader" => {
+                            let Some(url) = value.get("url").and_then(|v| v.as_str())
+                                .and_then(|url| source_reader_url(source, url)) else { return };
+                            AppEvent::OpenSourceReader(source.to_string(), url.into())
+                        }
+                        "open-account" => AppEvent::OpenAccount(source.to_string()),
+                        "read-account-page" => AppEvent::ReadAccountPage(source.to_string()),
+                        "read-account-cookies" => AppEvent::ReadAccountCookies(source.to_string()),
+                        _ => return,
+                    };
+                    let _ = proxy.send_event(event);
+                }
+            }
+        })
         .with_custom_protocol("app".into(), |_id, req| handle_app_request(req))
         .with_asynchronous_custom_protocol("mhttp".into(), |_id, req, responder| {
             handle_mhttp_async(req, responder);
@@ -1275,14 +1274,106 @@ fn main() -> wry::Result<()> {
         .with_url("http://app.localhost/index.html")
         .build(&window)?;
 
-    event_loop.run(move |event, _, control_flow| {
+    let main_id = window.id();
+    let mut account_windows: HashMap<String, (tao::window::Window, wry::WebView)> = HashMap::new();
+    let mut reader_windows: HashMap<String, (tao::window::Window, wry::WebView)> = HashMap::new();
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::UserEvent(AppEvent::OpenSourceReader(source, value)) => {
+                let Some(url) = source_reader_url(&source, &value) else { return };
+                if let Some((reader_window, reader_view)) = reader_windows.get(&source) {
+                    if reader_view.url().ok().as_deref() != Some(url.as_str()) {
+                        let _ = reader_view.load_url(url.as_str());
+                    }
+                    reader_window.set_minimized(false);
+                    reader_window.set_focus();
+                    return;
+                }
+                if let Ok(reader_window) = WindowBuilder::new()
+                    .with_title(format!("MangaReader — {}", url.host_str().unwrap_or(&source)))
+                    .with_window_icon(render_window_icon(64))
+                    .with_inner_size(LogicalSize::new(1080.0, 800.0))
+                    .with_theme(Some(Theme::Dark))
+                    .build(target)
+                {
+                    let nav_source = source.clone();
+                    let popup_source = source.clone();
+                    let popup_proxy = account_proxy.clone();
+                    let reader = WebViewBuilder::new()
+                        .with_navigation_handler(move |value| source_reader_url(&nav_source, &value).is_some())
+                        .with_new_window_req_handler(move |value| {
+                            if let Some(url) = source_reader_url(&popup_source, &value) {
+                                let _ = popup_proxy.send_event(AppEvent::OpenSourceReader(popup_source.clone(), url.into()));
+                            }
+                            false
+                        })
+                        .with_url(url.as_str())
+                        .build(&reader_window);
+                    if let Ok(reader_view) = reader {
+                        reader_windows.insert(source, (reader_window, reader_view));
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::OpenAccount(source)) => {
+                if let Some((account_window, _)) = account_windows.get(&source) {
+                    account_window.set_visible(true);
+                    account_window.set_focus();
+                    return;
+                }
+                if let Some(url) = account_site(&source) {
+                    if let Ok(account_window) = WindowBuilder::new()
+                        .with_title(format!("MangaReader — {source}"))
+                        .with_inner_size(LogicalSize::new(1000.0, 760.0))
+                        .build(target)
+                    {
+                        if let Ok(account_view) = WebViewBuilder::new().with_url(url).build(&account_window) {
+                            account_windows.insert(source, (account_window, account_view));
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::ReadAccountPage(source)) => {
+                if let Some((_, account_view)) = account_windows.get(&source) {
+                    if !account_view.url().is_ok_and(|url| is_account_url(&source, &url)) {
+                        return;
+                    }
+                    let callback_proxy = account_proxy.clone();
+                    let script = account_page_script(&source);
+                    let _ = account_view.evaluate_script_with_callback(&script, move |result| {
+                        let _ = callback_proxy.send_event(AppEvent::AccountPageResult(result));
+                    });
+                }
+            }
+            Event::UserEvent(AppEvent::ReadAccountCookies(source)) => {
+                if let Some(url) = account_site(&source) {
+                    let cookie_view = account_windows.get(&source).map_or(&webview, |(_, view)| view);
+                    let jar = cookie_view.cookies_for_url(url).unwrap_or_default();
+                    let header = jar
+                        .iter()
+                        .map(|c| format!("{}={}", c.name(), c.value()))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let payload = serde_json::json!({ "sourceId": source, "cookies": header }).to_string();
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('account-page-result', {{detail: {payload}}}));"
+                    );
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(AppEvent::AccountPageResult(result)) => {
+                let js = format!("window.dispatchEvent(new CustomEvent('account-page-result', {{detail: {result}}}));");
+                let _ = webview.evaluate_script(&js);
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if window_id == main_id {
+                    *control_flow = ControlFlow::Exit;
+                } else {
+                    account_windows.retain(|_, (w, _)| w.id() != window_id);
+                    reader_windows.retain(|_, (w, _)| w.id() != window_id);
+                }
+            }
+            _ => {}
         }
-    });
+    })
 }

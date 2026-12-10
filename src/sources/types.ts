@@ -42,6 +42,21 @@ export const GENRES: GenreDef[] = [
   { id: 'thriller', name: 'Триллер', nameEn: 'Thriller', md: '07251805-a27e-4d59-b488-f0bfbec15168', lib: 69, remanga: 37, madara: 'thriller' },
 ];
 
+export interface AniListCharacter {
+  name: string;
+  native?: string;
+  image?: string;
+  role?: string;
+}
+
+export interface AniListRelation {
+  anilistId?: number;
+  relationType: string;
+  title: string;
+  type?: string;
+  cover?: string;
+}
+
 export interface Manga {
   id: string;
   sourceId: string;
@@ -52,18 +67,27 @@ export interface Manga {
   description?: string;
   author?: string;
   status?: string;
+  year?: number;
   tags?: string[];
   kind?: 'manga' | 'manhwa' | 'manhua';
   isAdult?: boolean;  // 18+ age rating (Mature / Gore / Seinen 18+ / Ecchi)
   isHentai?: boolean; // Explicit Hentai / Pornographic
+  isComics?: boolean;  // Western comics, not anime/manga/manhwa/manhua
   rating?: number;
   variants?: Manga[]; // Grouped entries from other sources for the same manga
+  anilistId?: number;
+  characters?: AniListCharacter[];
+  relations?: AniListRelation[];
+  bannerImage?: string;
+  verifiedAniList?: true; // Display fields were copied exclusively from AniList.
+  metaSource?: 'anilist'; // metadata was overridden by AniList
 }
 
 export interface Chapter {
   id: string;
   title: string;
   number?: string;
+  volume?: string;
   date?: string;
   lang?: string;
 }
@@ -71,6 +95,7 @@ export interface Chapter {
 export interface Page {
   url: string;
   referer?: string;
+  cookie?: string; // session needed by the image proxy (kept in memory only)
 }
 
 export interface Source {
@@ -79,6 +104,8 @@ export interface Source {
   lang: 'ru' | 'en' | 'multi';
   isAdultSource?: boolean;
   isHentaiSource?: boolean;
+  supportsExplicitCatalog?: boolean;
+  isComicsSource?: boolean;
   popular(page: number, filter: CatalogFilter): Promise<Manga[]>;
   search(query: string, page: number, filter: CatalogFilter): Promise<Manga[]>;
   detail(id: string): Promise<Manga>;

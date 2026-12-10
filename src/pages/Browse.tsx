@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
-import { deduplicateManga, getSource, sources } from '../sources';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  deduplicateManga,
+  filterMangaByContent,
+  findSource,
+  getActiveSources,
+} from '../sources';
 import {
   GENRES,
   type CatalogFilter,
-  type ContentFilter,
-  type Lang,
   type Manga,
   type MangaKind,
   type SortBy,
@@ -15,20 +18,19 @@ import Icon from '../components/Icon';
 import { useStore } from '../lib/store';
 import { getDisplayTitle, getSubtitle } from '../lib/i18n';
 import { proxied } from '../lib/http';
+import { ANILIST_ID, browseAniList, toAniListManga } from '../lib/anilist';
+import { withParserTimeout } from '../sources/match';
+import { sourceReaderTarget } from '../sources/readerWindow';
+import SourceReaderButton from '../components/SourceReaderButton';
 
-export default function Browse({ nav }: { nav: Nav }) {
-  const { settings, updateSettings, uiLang, t } = useStore();
+export default function Browse({ nav, explicit = false, active }: { nav: Nav; explicit?: boolean; active: boolean }) {
+  const { settings, uiLang, t } = useStore();
 
-  // Multi-select sources (default: MangaLib, Remanga, MangaDex)
-  const [selectedSources, setSelectedSources] = useState<string[]>(['mangalib', 'remanga', 'mangadex']);
-  const [openPanel, setOpenPanel] = useState<'none' | 'genres' | 'sources'>('none');
+  const [openPanel, setOpenPanel] = useState<'none' | 'genres'>('none');
 
-  const [lang, setLang] = useState<Lang>(settings.lang);
   const [sort, setSort] = useState<SortBy>('popular');
   const [kind, setKind] = useState<MangaKind>('all');
   const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
-  const [adult, setAdult] = useState<ContentFilter>(settings.adult || 'allow');
-  const [hentai, setHentai] = useState<ContentFilter>(settings.hentai || 'hide');
 
   const [q, setQ] = useState('');
   const [submittedQ, setSubmittedQ] = useState('');
@@ -39,20 +41,19 @@ export default function Browse({ nav }: { nav: Nav }) {
 
   const [rawItems, setRawItems] = useState<Manga[]>([]);
   const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [errs, setErrs] = useState<string[]>([]);
+  const [errs, setErrs] = useState<{ sourceId?: string; message: string }[]>([]);
+  const loadIdRef = useRef(0);
 
-  const visibleSources = sources.filter((s) => {
-    if (s.isHentaiSource && hentai === 'hide') return false;
-    if (s.isAdultSource && !s.isHentaiSource && adult === 'hide') return false;
-    return true;
-  });
-
-  const activeSources = visibleSources.filter((s) => selectedSources.includes(s.id));
-  const targetSources = activeSources.length > 0 ? activeSources : visibleSources.slice(0, 3);
+  const adult = explicit ? 'allow' : settings.adult;
+  const hentai = explicit ? 'only' : 'hide';
+  const content = { ...settings, adult, hentai } as const;
+  const targetSources = explicit ? getActiveSources(content)
+    .filter((source) => source.isHentaiSource || source.supportsExplicitCatalog) : [];
 
   const filter: CatalogFilter = {
-    lang,
+    lang: settings.lang,
     sort,
     kind,
     genres: selectedGenres,
@@ -71,94 +72,93 @@ export default function Browse({ nav }: { nav: Nav }) {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  // Live autocomplete search suggestions as user types
+  const catalogPage = async (p: number, query: string) => {
+    const errors: { sourceId?: string; message: string }[] = [];
+    if (!explicit) {
+      try {
+        const response = await withParserTimeout(browseAniList(p, query, filter));
+        return { items: response.items.map((item) => toAniListManga(item, uiLang)), hasMore: response.hasMore, errors };
+      } catch (e) {
+        errors.push({ message: `AniList: ${e instanceof Error ? e.message : String(e)}` });
+        return { items: [], hasMore: false, errors };
+      }
+    }
+
+    const settled = await Promise.allSettled(targetSources.map((source) => withParserTimeout(
+      query ? source.search(query, p, filter) : source.popular(p, filter),
+    )));
+    const lists = settled.map((result, index) => {
+      if (result.status === 'fulfilled') return result.value;
+      const source = targetSources[index];
+      errors.push({ sourceId: source.id, message: `${source.name}: ${result.reason?.message || result.reason}` });
+      return [];
+    });
+    const depth = Math.max(0, ...lists.map((list) => list.length));
+    const merged = Array.from({ length: depth }, (_, i) => lists.flatMap((list) => list[i] ? [list[i]] : [])).flat();
+    return {
+      items: filterMangaByContent(merged, content),
+      hasMore: depth > 0,
+      errors,
+    };
+  };
+
+  const sourceKey = targetSources.map((source) => source.id).join(',');
+  const filterKey = JSON.stringify([sourceKey, filter, settings.hideComics, settings.comicsSourcesEnabled, uiLang]);
+
   useEffect(() => {
     const trimmed = q.trim();
-    if (trimmed.length < 2) {
-      setSuggestions([]);
-      setLoadingSuggest(false);
-      return;
-    }
+    setSuggestions([]);
+    setLoadingSuggest(false);
+    if (!active || !showSuggestions || trimmed.length < 2) return;
     let cancelled = false;
     setLoadingSuggest(true);
     const timer = setTimeout(async () => {
-      const settled = await Promise.allSettled(
-        targetSources.slice(0, 3).map((s) => s.search(trimmed, 1, filter)),
-      );
+      const result = await catalogPage(1, trimmed);
       if (cancelled) return;
-      const merged: Manga[] = [];
-      settled.forEach((r) => {
-        if (r.status === 'fulfilled') merged.push(...r.value.slice(0, 5));
-      });
-      setSuggestions(deduplicateManga(merged).slice(0, 7));
+      setSuggestions(deduplicateManga(result.items).slice(0, 7));
       setLoadingSuggest(false);
-    }, 260);
-
+    }, 350);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [q, selectedSources.join(','), adult, hentai]);
+  }, [q, active, showSuggestions, filterKey]);
 
-  const load = async (p: number, reset: boolean, queryOverride?: string) => {
-    const activeQ = queryOverride !== undefined ? queryOverride : submittedQ;
+  const load = async (p: number, reset: boolean) => {
+    const id = ++loadIdRef.current;
     setLoading(true);
-    if (reset) setErrs([]);
-
-    const settled = await Promise.allSettled(
-      targetSources.map((s) => (activeQ.trim() ? s.search(activeQ.trim(), p, filter) : s.popular(p, filter))),
-    );
-
-    const merged: Manga[] = [];
-    const errors: string[] = [];
-    const maxLen = Math.max(0, ...settled.map((r) => (r.status === 'fulfilled' ? r.value.length : 0)));
-    for (let i = 0; i < maxLen; i++) {
-      settled.forEach((r) => {
-        if (r.status === 'fulfilled' && r.value[i]) merged.push(r.value[i]);
-      });
-    }
-    settled.forEach((r, idx) => {
-      if (r.status === 'rejected') {
-        errors.push(`${targetSources[idx].name}: ${r.reason?.message || r.reason}`);
-      }
-    });
-
-    if (sort === 'rating') {
-      merged.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    if (reset) {
+      setErrs([]);
+      setRawItems([]);
+      setHasMore(false);
     }
 
-    setRawItems((prev) => (reset ? merged : [...prev, ...merged]));
-    setErrs(errors);
-    setPage(p);
+    let result = await catalogPage(p, submittedQ);
+    // Sources can have pages where every title is filtered out.
+    for (let skipped = 0; id === loadIdRef.current && !result.items.length && result.hasMore && skipped < 2; skipped++) {
+      result = await catalogPage(++p, submittedQ);
+    }
+    if (id !== loadIdRef.current) return;
+    setRawItems((prev) => reset ? result.items : [...prev, ...result.items]);
+    setErrs(result.errors);
+    setHasMore(result.hasMore);
+    // Keep the last successful page so retry repeats a failed AniList request.
+    if (explicit || !result.errors.length) setPage(p);
     setLoading(false);
   };
 
   useEffect(() => {
-    load(1, true);
-  }, [
-    selectedSources.join(','),
-    lang,
-    sort,
-    kind,
-    selectedGenres.join(','),
-    adult,
-    hentai,
-    submittedQ,
-  ]);
+    void load(1, true);
+    return () => { loadIdRef.current++; };
+  }, [filterKey, submittedQ]);
 
-  const items = deduplicateManga(rawItems);
+  const items = useMemo(() => {
+    const all = deduplicateManga(rawItems);
+    return sort === 'rating' ? [...all].sort((a, b) => (b.rating || 0) - (a.rating || 0)) : all;
+  }, [rawItems, sort]);
 
   const toggleGenre = (gid: string) => {
     setSelectedGenres((prev) => (prev.includes(gid) ? prev.filter((x) => x !== gid) : [...prev, gid]));
-  };
-
-  const toggleSource = (sid: string) => {
-    setSelectedSources((prev) => {
-      if (prev.includes(sid)) {
-        return prev.length > 1 ? prev.filter((x) => x !== sid) : prev;
-      }
-      return [...prev, sid];
-    });
   };
 
   const submitSearch = () => {
@@ -235,7 +235,7 @@ export default function Browse({ nav }: { nav: Nav }) {
                       <div className="suggest-title">{title}</div>
                       {sub && <div className="suggest-sub">{sub}</div>}
                       <div className="suggest-meta">
-                        <span>{getSource(m.sourceId).name}{siteCount > 1 ? ` +${siteCount - 1}` : ''}</span>
+                        <span>{m.sourceId === ANILIST_ID ? 'AniList' : findSource(m.sourceId)?.name}{siteCount > 1 ? ` +${siteCount - 1}` : ''}</span>
                         {m.rating && m.rating > 0 ? <span>★ {m.rating.toFixed(1)}</span> : null}
                         {m.kind && <span>{m.kind.toUpperCase()}</span>}
                       </div>
@@ -281,57 +281,6 @@ export default function Browse({ nav }: { nav: Nav }) {
           </span>
           <Icon name="chevron" size={16} />
         </button>
-
-        {/* Кнопка разворачивания Источников (мультивыбор) */}
-        <button
-          className={'btn filter-toggle' + (openPanel === 'sources' ? ' active-btn' : '')}
-          onClick={() => setOpenPanel(openPanel === 'sources' ? 'none' : 'sources')}
-        >
-          <span>
-            {t('btn_sources')} ({targetSources.length})
-          </span>
-          <Icon name="chevron" size={16} />
-        </button>
-
-        {/* 18+ Возрастной рейтинг (отдельно от Хентая) */}
-        <select
-          className="select"
-          value={adult}
-          onChange={(e) => {
-            const v = e.target.value as ContentFilter;
-            setAdult(v);
-            updateSettings({ adult: v });
-          }}
-        >
-          <option value="hide">{t('adult_hide')}</option>
-          <option value="allow">{t('adult_allow')}</option>
-          <option value="only">{t('adult_only')}</option>
-        </select>
-
-        {/* Хентай (отдельно от 18+) */}
-        <select
-          className="select"
-          value={hentai}
-          onChange={(e) => {
-            const v = e.target.value as ContentFilter;
-            setHentai(v);
-            updateSettings({ hentai: v });
-            if (v !== 'hide' && !selectedSources.includes('hentailib')) {
-              setSelectedSources((prev) => [...prev, 'hentailib']);
-            }
-          }}
-        >
-          <option value="hide">{t('hentai_hide')}</option>
-          <option value="allow">{t('hentai_allow')}</option>
-          <option value="only">{t('hentai_only')}</option>
-        </select>
-
-        {/* Язык перевода глав */}
-        <select className="select" value={lang} onChange={(e) => setLang(e.target.value as Lang)}>
-          <option value="all">{t('lang_all')}</option>
-          <option value="ru">{t('lang_ru')}</option>
-          <option value="en">{t('lang_en')}</option>
-        </select>
       </div>
 
       {/* Раскрывающаяся панель мультивыбора Жанров */}
@@ -368,47 +317,6 @@ export default function Browse({ nav }: { nav: Nav }) {
         </div>
       )}
 
-      {/* Раскрывающаяся панель мультивыбора Источников */}
-      {openPanel === 'sources' && (
-        <div className="panel dropdown-panel">
-          <div className="dropdown-panel-head">
-            <b>{t('btn_sources')}</b>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                className="btn small-btn"
-                onClick={() => setSelectedSources(visibleSources.map((s) => s.id))}
-              >
-                {t('select_all')}
-              </button>
-              <button
-                className="btn small-btn"
-                onClick={() => setSelectedSources(['mangalib', 'remanga', 'mangadex'])}
-              >
-                {t('btn_reset')}
-              </button>
-              <button className="iconbtn" onClick={() => setOpenPanel('none')}>
-                <Icon name="close" size={16} />
-              </button>
-            </div>
-          </div>
-          <div className="chips" style={{ marginBottom: 0 }}>
-            {visibleSources.map((s) => {
-              const on = selectedSources.includes(s.id);
-              return (
-                <button
-                  key={s.id}
-                  className={'chip' + (on ? ' on' : '')}
-                  onClick={() => toggleSource(s.id)}
-                >
-                  {on && <Icon name="check" size={13} />} {s.name}
-                  {s.isHentaiSource ? ' (Hentai)' : s.isAdultSource ? ' (18+)' : ''}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {/* Активные теги выбранных жанров (для быстрого снятия) */}
       {selectedGenres.length > 0 && openPanel !== 'genres' && (
         <div className="chips" style={{ marginTop: 4 }}>
@@ -427,8 +335,8 @@ export default function Browse({ nav }: { nav: Nav }) {
         </div>
       )}
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <h2 className="h">
+      <div className="catalog-heading">
+        <h2>
           {submittedQ
             ? `${t('heading_search')}: «${submittedQ}»`
             : sort === 'rating'
@@ -446,16 +354,29 @@ export default function Browse({ nav }: { nav: Nav }) {
         )}
       </div>
 
-      {errs.map((e, i) => (
-        <div key={i} className="err">
-          {e}
+      {errs.map(({ sourceId, message }) => (
+        <div key={sourceId || 'anilist'} className="err">
+          {message}{' '}
+          {sourceId && <SourceReaderButton target={sourceReaderTarget(sourceId, { query: submittedQ })} />}
         </div>
       ))}
 
-      <MangaGrid items={items} onPick={nav.open} />
+      {!explicit && errs.length > 0 && (
+        <button className="btn" onClick={() => void load(items.length ? page + 1 : 1, items.length === 0)} disabled={loading}>
+          {t('retry_source')}
+        </button>
+      )}
 
-      {loading && <div className="muted center">{t('loading')}</div>}
-      {!loading && items.length > 0 && (
+      {loading && items.length === 0 ? (
+        <div className="catalog-loading" role="status" aria-label={t('loading')}>
+          <span className="muted">{t('loading')}</span>
+          <div className="grid" aria-hidden="true">
+            {Array.from({ length: 10 }, (_, i) => <div key={i} className="cover" />)}
+          </div>
+        </div>
+      ) : <MangaGrid items={items} onPick={nav.open} />}
+      {loading && items.length > 0 && <div className="muted center" role="status">{t('loading')}</div>}
+      {!loading && hasMore && (
         <div className="center">
           <button className="btn" onClick={() => load(page + 1, false)}>
             {t('load_more')}
@@ -463,7 +384,7 @@ export default function Browse({ nav }: { nav: Nav }) {
         </div>
       )}
       {!loading && items.length === 0 && !errs.length && (
-        <div className="muted center">{t('nothing_found')}</div>
+        <div className="muted center">{t(explicit && !targetSources.length ? 'sources_disabled' : 'nothing_found')}</div>
       )}
     </div>
   );

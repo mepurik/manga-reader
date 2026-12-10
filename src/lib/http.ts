@@ -3,6 +3,7 @@ import type { Page } from '../sources/types';
 declare global {
   interface Window {
     __RUST_BACKEND__?: boolean;
+    ipc?: { postMessage(message: string): void };
     api?: {
       http(
         url: string,
@@ -15,11 +16,6 @@ declare global {
         upscale?: string;
       }): Promise<DownloadResult>;
       openFolder?(path?: string): Promise<void>;
-      translatePage?(
-        url: string,
-        referer: string | undefined,
-        targetLang: string,
-      ): Promise<TranslatedBubble[]>;
     };
   }
 }
@@ -33,6 +29,18 @@ export interface ReqOpts {
 const isRust = () => typeof window !== 'undefined' && Boolean(window.__RUST_BACKEND__);
 const hasElectron = () => typeof window !== 'undefined' && Boolean(window.api);
 
+export const isBrowserCheck = (html: string): boolean =>
+  /id=["']challenge-form|\/cdn-cgi\/challenge-platform|turnstile\/v0\/api\.js\?onload=__gtr|(?:<title[^>]*>[^<]*)(?:making sure you.{0,12}re not a bot|just a moment|checking your browser)/i.test(html);
+
+export class HttpError extends Error {
+  readonly browserCheck: boolean;
+
+  constructor(readonly status: number, url: string, response: string) {
+    super(`HTTP ${status} — ${url}`);
+    this.browserCheck = isBrowserCheck(response) || /challenges\.cloudflare\.com\/turnstile/i.test(response);
+  }
+}
+
 export async function reqText(url: string, opts?: ReqOpts): Promise<string> {
   if (isRust()) {
     const r = await fetch('http://mhttp.localhost/proxy', {
@@ -42,17 +50,17 @@ export async function reqText(url: string, opts?: ReqOpts): Promise<string> {
     });
     const status = Number(r.headers.get('x-upstream-status') || r.status);
     const text = await r.text();
-    if (status < 200 || status >= 300) throw new Error(`HTTP ${status} — ${url}`);
+    if (status < 200 || status >= 300) throw new HttpError(status, url, text);
     return text;
   }
   if (window.api?.http) {
     const res = await window.api.http(url, opts);
-    if (!res.ok) throw new Error(`HTTP ${res.status} — ${url}`);
+    if (!res.ok) throw new HttpError(res.status, url, res.text);
     return res.text;
   }
   const r = await fetch(url, opts);
   const text = await r.text();
-  if (!r.ok) throw new Error(`HTTP ${r.status} — ${url}`);
+  if (!r.ok) throw new HttpError(r.status, url, text);
   return text;
 }
 
@@ -65,18 +73,69 @@ export async function reqDoc(url: string, opts?: ReqOpts): Promise<Document> {
   return new DOMParser().parseFromString(html, 'text/html');
 }
 
-export const proxied = (url?: string, referer?: string, upscale?: string) => {
+export const proxied = (url?: string, referer?: string, upscale?: string, cookie?: string) => {
   if (!url) return '';
   const up = upscale && upscale !== 'off' ? `&up=${encodeURIComponent(upscale)}` : '';
   const ref = referer ? `&r=${encodeURIComponent(referer)}` : '';
+  const ck = cookie ? `&c=${encodeURIComponent(cookie)}` : '';
   if (isRust()) {
-    return `http://mimg.localhost/img?u=${encodeURIComponent(url)}${ref}${up}`;
+    return `http://mimg.localhost/img?v=2&u=${encodeURIComponent(url)}${ref}${up}${ck}`;
   }
   if (hasElectron()) {
-    return `mimg://img/?u=${encodeURIComponent(url)}${ref}${up}`;
+    return `mimg://img/?u=${encodeURIComponent(url)}${ref}${up}${ck}`;
   }
   return url;
 };
+
+export interface CacheStats { bytes: number; files: number }
+
+export async function configureCache(limitMb: number, ttlDays: number): Promise<void> {
+  if (!isRust()) return;
+  await fetch('http://mhttp.localhost/configure-cache', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limitMb, ttlDays }),
+  }).catch(() => {});
+}
+
+export async function getCacheStats(): Promise<CacheStats> {
+  if (!isRust()) return { bytes: 0, files: 0 };
+  try {
+    const r = await fetch('http://mhttp.localhost/cache-stats');
+    return await r.json();
+  } catch {
+    return { bytes: 0, files: 0 };
+  }
+}
+
+export async function clearImageCache(): Promise<CacheStats> {
+  if (!isRust()) return { bytes: 0, files: 0 };
+  try {
+    const r = await fetch('http://mhttp.localhost/clear-cache', { method: 'POST' });
+    return await r.json();
+  } catch {
+    return { bytes: 0, files: 0 };
+  }
+}
+
+export async function prepareChapter(
+  pages: Page[],
+  upscale?: string,
+): Promise<void> {
+  if (!isRust() || !upscale || upscale === 'off' || !pages.length) return;
+  try {
+    await fetch('http://mhttp.localhost/prepare-chapter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pages: pages.map((p) => ({ url: p.url, referer: p.referer, cookie: p.cookie })),
+        upscale,
+      }),
+    });
+  } catch {
+    // processing is best-effort; Reader still shows originals
+  }
+}
 
 export interface DownloadResult {
   ok: boolean;
@@ -95,7 +154,7 @@ export async function downloadChapterToDisk(
   const payload = {
     manga_title: mangaTitle,
     chapter_title: chapterTitle,
-    pages: pages.map((p) => ({ url: p.url, referer: p.referer })),
+    pages: pages.map((p) => ({ url: p.url, referer: p.referer, cookie: p.cookie })),
     upscale: upscale || 'off',
   };
   if (isRust()) {
@@ -112,6 +171,21 @@ export async function downloadChapterToDisk(
   return { ok: false, dir: '', cbz: '', count: 0, error: 'Not supported on this platform' };
 }
 
+/** Translation of title descriptions (not the removed page OCR feature). */
+export async function translateTextApi(text: string, targetLang: string): Promise<string> {
+  if (!text.trim()) return text;
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
+    const arr = await reqJson<any[]>(url);
+    if (Array.isArray(arr?.[0])) {
+      return arr[0].map((seg: any) => seg?.[0] || '').join('') || text;
+    }
+  } catch {
+    // ignore
+  }
+  return text;
+}
+
 export async function openDownloadsFolder(path = ''): Promise<void> {
   if (isRust()) {
     await fetch('http://mhttp.localhost/open-folder', {
@@ -124,57 +198,4 @@ export async function openDownloadsFolder(path = ''): Promise<void> {
   if (window.api?.openFolder) {
     await window.api.openFolder(path).catch(() => {});
   }
-}
-
-export interface TranslatedBubble {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  original: string;
-  translated: string;
-}
-
-export async function translateTextApi(text: string, targetLang: string): Promise<string> {
-  if (!text.trim()) return text;
-  if (isRust()) {
-    const r = await fetch('http://mhttp.localhost/translate-text', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, target_lang: targetLang }),
-    });
-    const j = await r.json();
-    return j.translated || text;
-  }
-  try {
-    const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
-    const arr = await reqJson<any[]>(gUrl);
-    if (Array.isArray(arr?.[0])) {
-      return arr[0].map((seg: any) => seg?.[0] || '').join('') || text;
-    }
-  } catch {
-    // ignore
-  }
-  return text;
-}
-
-export async function translatePageApi(
-  url: string,
-  referer: string | undefined,
-  targetLang: string,
-): Promise<TranslatedBubble[]> {
-  if (!url || !targetLang || targetLang === 'off') return [];
-  if (isRust()) {
-    const r = await fetch('http://mhttp.localhost/translate-page', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, referer, target_lang: targetLang }),
-    });
-    const j = await r.json();
-    return Array.isArray(j.bubbles) ? j.bubbles : [];
-  }
-  if (window.api?.translatePage) {
-    return window.api.translatePage(url, referer, targetLang);
-  }
-  return [];
 }

@@ -1,19 +1,41 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../lib/store';
 import type { Nav } from '../App';
 import { proxied } from '../lib/http';
-import { getSource } from '../sources';
+import { canShowMangaMetadata, findSource } from '../sources';
+import { sameChapterIndex } from '../sources/chapterRecovery';
+import { withParserTimeout } from '../sources/match';
+import type { Chapter } from '../sources/types';
 import { getDisplayTitle } from '../lib/i18n';
 import Icon from '../components/Icon';
 
-export default function Bookmarks({ nav }: { nav: Nav }) {
+export default function Bookmarks({ nav, active }: { nav: Nav; active: boolean }) {
   const { bookmarks, removeBookmark, settings, uiLang, t } = useStore();
   const [q, setQ] = useState('');
+  const request = useRef(0);
+
+  useEffect(() => () => { request.current++; }, [active, bookmarks]);
 
   const open = async (b: (typeof bookmarks)[number]) => {
-    const ch = await getSource(b.manga.sourceId).chapters(b.manga.id, settings.lang);
-    const idx = ch.findIndex((c) => c.id === b.chapterId);
-    nav.read(b.manga, ch, idx >= 0 ? idx : b.chapterIndex, b.page);
+    const id = ++request.current;
+    const saved: Chapter = { id: b.chapterId, title: b.chapterTitle };
+    const source = findSource(b.manga.sourceId);
+    const fetchChapters = (lang: typeof settings.lang) => withParserTimeout(
+      Promise.resolve().then(() => source?.chapters(b.manga.id, lang) || []), 8_000,
+    ).catch(() => undefined);
+    let chapters = await fetchChapters(settings.lang);
+    if (id !== request.current) return;
+    if (settings.lang !== 'all' && chapters && !chapters.some((chapter) => chapter.id === saved.id)) {
+      chapters = await fetchChapters('all') ?? chapters;
+    }
+    if (id !== request.current) return;
+    if (chapters) {
+      const exact = chapters.findIndex((chapter) => chapter.id === saved.id);
+      if (exact >= 0) return nav.read(b.manga, chapters, exact, b.page);
+      const updated = sameChapterIndex(saved, chapters);
+      if (updated >= 0) return nav.read(b.manga, chapters, updated);
+    }
+    nav.read(b.manga, [saved], 0, b.page);
   };
 
   const filtered = q.trim()
@@ -57,7 +79,7 @@ export default function Bookmarks({ nav }: { nav: Nav }) {
         <div className="list">
           {filtered.map((b) => (
             <div key={b.id} className="panel row" onClick={() => open(b)} style={{ cursor: 'pointer' }}>
-              {b.manga.cover && (
+              {canShowMangaMetadata(b.manga) && b.manga.cover && (
                 <img className="hcover" src={proxied(b.manga.cover, b.manga.coverReferer)} />
               )}
               <div className="grow">

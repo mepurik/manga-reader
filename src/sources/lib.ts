@@ -1,4 +1,5 @@
 import { reqJson } from '../lib/http';
+import { httpUrl } from './public';
 import { GENRES, type CatalogFilter, type Chapter, type Lang, type Manga, type Page, type Source } from './types';
 
 function extractText(val: any): string {
@@ -35,25 +36,22 @@ function libSource(opts: {
       const s =
         list.find((x) => x.id === 'compress' && x.site_ids?.includes(opts.siteId)) ||
         list.find((x) => x.id === 'main' && x.site_ids?.includes(opts.siteId));
-      imgServer = s?.url || 'https://img3.cdnlibs.org';
-    } catch {
-      imgServer = 'https://img3.cdnlibs.org';
-    }
-    return imgServer!;
+      imgServer = httpUrl(s?.url, opts.web)?.href;
+    } catch {}
+    return imgServer || 'https://img3.cdnlibs.org';
   };
 
   const toManga = (m: any): Manga => {
     const typeId = m.type?.id ?? m.type_id;
+    // lib.social type ids: 1 = Манга, 5 = Манхва, 6 = Маньхуа, 9 = Комикс.
+    const isComics = typeId === 9;
     const kind = typeId === 1 ? 'manga' : typeId === 5 ? 'manhwa' : typeId === 6 ? 'manhua' : undefined;
     const cautionId = m.ageRestriction?.id ?? m.caution?.id ?? m.caution ?? 0;
     const isHentai = Boolean(opts.isHentaiSource || m.site === 4);
+    // 3 = 16+, 4/5 = explicit 18+. Only 18+ counts as "adult content" here.
     const isAdult = Boolean(
       !isHentai &&
-        (opts.isAdultSource ||
-          cautionId === 3 ||
-          cautionId === 4 ||
-          cautionId === 5 ||
-          m.ageRestriction?.label === '18+'),
+        (opts.isAdultSource || cautionId === 4 || cautionId === 5 || m.ageRestriction?.label === '18+'),
     );
     const rawRate = parseFloat(m.rating?.average || m.rating?.averageFormated || m.rate_avg || '');
     return {
@@ -67,6 +65,7 @@ function libSource(opts: {
       kind,
       isAdult,
       isHentai,
+      isComics,
       rating: Number.isFinite(rawRate) && rawRate > 0 ? rawRate : undefined,
     };
   };
@@ -81,7 +80,7 @@ function libSource(opts: {
     const p: string[] = [
       `site_id[]=${opts.siteId}`,
       `page=${page}`,
-      `limit=24`,
+      `limit=60`,
       `fields[]=rate_avg`,
       `fields[]=rate`,
     ];
@@ -111,13 +110,10 @@ function libSource(opts: {
       }
     }
 
-    if (!opts.isHentaiSource) {
-      if (f.adult === 'only') {
-        p.push('caution[]=3');
-      } else if (f.adult === 'hide') {
-        p.push('caution[]=0');
-      }
-    }
+    // NOTE: the old `caution[]=0` parameter is no longer accepted by
+    // api.lib.social (HTTP 422 "The selected caution.0 is invalid").
+    // Content filtering is done client-side by filterMangaByContent(), so no
+    // age-restriction query parameter is sent here anymore.
 
     return p.join('&');
   };
@@ -188,6 +184,7 @@ function libSource(opts: {
         out.push({
           id: `${id}::number=${c.number}&volume=${c.volume}${branchQ}`,
           number: String(c.number ?? ''),
+          volume: c.volume == null ? undefined : String(c.volume),
           title: `Том ${c.volume} Гл. ${c.number}${c.name ? ' — ' + c.name : ''}`,
           date: typeof b.created_at === 'string' ? b.created_at.slice(0, 10) : undefined,
           lang: 'ru',
@@ -197,16 +194,21 @@ function libSource(opts: {
     },
 
     async pages(chapterId: string): Promise<Page[]> {
-      const [slug, query] = chapterId.split('::');
+      const [slug, rawQuery = ''] = chapterId.split('::');
+      const cleanQuery = rawQuery.replace(/^\?+/, '');
+      const url = cleanQuery ? `${API}/manga/${slug}/chapter?${cleanQuery}` : `${API}/manga/${slug}/chapter`;
       const [srv, r] = await Promise.all([
         getServer(),
-        reqJson(`${API}/manga/${slug}/chapter?${query}`, { headers }),
+        reqJson(url, { headers }),
       ]);
-      const d = r.data;
+      const entries: unknown = r.data?.pages;
+      if (!Array.isArray(entries)) throw new Error(`${opts.name}: источник не вернул список страниц главы.`);
       const base = srv.replace(/\/+$/, '');
-      return (d?.pages || []).map((p: any) => {
-        const raw = String(p.url || p.image || '');
-        const url = /^https?:\/\//i.test(raw) ? raw : `${base}/${raw.replace(/^\/+/, '')}`;
+      return entries.map((p) => {
+        const raw = p?.url || p?.image;
+        // The API also returns paths such as //manga/..., relative to its image server.
+        const url = typeof raw === 'string' ? httpUrl(raw.trim().replace(/^\/+/, ''), `${base}/`)?.href : undefined;
+        if (!url) throw new Error(`${opts.name}: источник вернул неполный список страниц.`);
         return { url, referer: opts.web + '/' };
       });
     },

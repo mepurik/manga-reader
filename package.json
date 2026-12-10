@@ -1,47 +1,32 @@
 {
   "name": "manga-reader-rust",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MangaReader — Rust & Upscaler Edition",
-  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && cargo build --release",
+    "build": "vite build && cargo build --release --locked",
     "build:ui": "vite build",
-    "start": "cargo run --release",
-    "typecheck": "tsc"
+    "start": "npm run build:ui && cargo run --release --locked",
+    "typecheck": "tsc",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "dependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
-  },
-  "build": {
-    "appId": "local.mangareader",
-    "asar": false,
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/index.html",
-      "dist/assets/**",
-      "electron/**"
-    ],
-    "win": {
-      "target": "portable"
-    }
   },
   "devDependencies": {
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "concurrently": "^10.0.7",
-    "electron": "^45.3.0",
-    "electron-builder": "^26.18.0",
+    "linkedom": "0.18.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "wait-on": "^9.5.1"
+    "vite": "^8.3.8"
   }
 }

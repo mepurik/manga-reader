@@ -56,7 +56,7 @@ export default function Stats() {
           {top.map((m, i) => (
             <div key={i} className="panel toprow">
               <span className="rank">#{i + 1}</span>
-              {m.cover && <img className="hcover" src={proxied(m.cover, m.coverReferer)} />}
+              {m.verifiedCover && m.cover && <img className="hcover" src={proxied(m.cover, m.coverReferer)} />}
               <div className="grow">
                 <b>{m.title}</b>
                 <div className="muted">
