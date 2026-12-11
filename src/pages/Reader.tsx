@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { chapterLoadMessage, discoverChapterAlternatives, loadChapterPages, type ChapterAlternative } from '../sources/chapterRecovery';
+import { discoverChapterAlternatives, loadChapterPages, type ChapterAlternative } from '../sources/chapterRecovery';
+import { sourceFailure } from '../sources/sourceFailure';
 import type { Chapter, Manga, Page } from '../sources/types';
 import type { Nav } from '../App';
-import { prepareChapter, proxied } from '../lib/http';
+import { offlinePages, prepareChapter, proxied } from '../lib/http';
 import {
   matchesBookmark,
   UPSCALE_OPTIONS,
@@ -12,6 +13,9 @@ import {
 } from '../lib/store';
 import { getDisplayTitle } from '../lib/i18n';
 import Icon from '../components/Icon';
+import SourceReaderButton from '../components/SourceReaderButton';
+import { sourceReaderTarget } from '../sources/readerWindow';
+import { isAndroid } from '../lib/android';
 
 function PageImage({
   pageItem,
@@ -19,6 +23,7 @@ function PageImage({
   maxWidthStyle,
   widthStyle,
   maxHeightStyle,
+  eager,
   failureMessage,
   onFailure,
 }: {
@@ -27,11 +32,14 @@ function PageImage({
   maxWidthStyle: string;
   widthStyle: string;
   maxHeightStyle?: string;
+  eager?: boolean;
   failureMessage: string;
   onFailure: () => void;
 }) {
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [original, setOriginal] = useState(false);
+  const originalUrl = proxied(pageItem.url, pageItem.referer, 'off', pageItem.cookie);
+  const imageUrl = original ? originalUrl : proxied(pageItem.url, pageItem.referer, upscale, pageItem.cookie);
   return (
     <div
       className={'page-wrap' + (status === 'ready' ? '' : ' page-placeholder')}
@@ -41,12 +49,12 @@ function PageImage({
       }}
     >
       {status === 'failed' ? <p className="err" role="status">{failureMessage}</p> : <img
-        src={proxied(pageItem.url, pageItem.referer, original ? 'off' : upscale, pageItem.cookie)}
+        src={imageUrl}
         alt=""
-        loading={maxHeightStyle ? 'eager' : 'lazy'}
+        loading={maxHeightStyle || eager ? 'eager' : 'lazy'}
         onLoad={() => setStatus('ready')}
         onError={() => {
-          if (upscale !== 'off' && !original) {
+          if (imageUrl !== originalUrl) {
             setOriginal(true);
             return;
           }
@@ -85,6 +93,7 @@ export default function Reader({
 }) {
   const {
     settings,
+    isChapterDownloaded,
     updateSettings,
     recordHistory,
     recordStats,
@@ -113,11 +122,13 @@ export default function Reader({
   const scroller = useRef<HTMLDivElement>(null);
   const seenPages = useRef(new Set<number>());
   const resumePage = useRef(startPage);
+  const offlinePath = isChapterDownloaded(manga, ch);
 
   useEffect(() => {
     if (initialPages && attempt === 0) return;
     let active = true;
-    loadChapterPages(manga.sourceId, ch.id)
+    const local = offlinePath ? offlinePages(offlinePath).catch(() => []) : Promise.resolve([]);
+    local.then((pages) => pages.length ? pages : loadChapterPages(manga.sourceId, ch.id))
       .then((list) => {
         if (!active) return;
         const initial = Math.min(Math.max(0, Math.trunc(resumePage.current) || 0), Math.max(0, list.length - 1));
@@ -125,10 +136,10 @@ export default function Reader({
         setPage(initial);
         setPages(list);
       })
-      .catch((e) => { if (active) setErr(chapterLoadMessage(e)); })
+      .catch((e) => { if (active) setErr(sourceFailure(e, uiLang)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [manga.sourceId, ch.id, initialPages, attempt]);
+  }, [manga.sourceId, ch.id, initialPages, attempt, offlinePath]);
 
   const retryChapter = () => {
     resumePage.current = page;
@@ -154,7 +165,9 @@ export default function Reader({
   }, [readingFailed, manga, ch, sourceRecoveryKey]);
 
   useEffect(() => {
-    if (pages.length) void prepareChapter(pages.slice(resumePage.current + 1, resumePage.current + 5), upscale);
+    if (pages.length && !pages[0].url.startsWith('http://mimg.localhost/offline?')) {
+      void prepareChapter(pages.slice(resumePage.current + 1, resumePage.current + 5), upscale);
+    }
   }, [pages, upscale]);
 
   useLayoutEffect(() => {
@@ -337,12 +350,17 @@ export default function Reader({
 
       {loading && <div className="muted center" style={{ marginTop: 80 }}>{t('loading_pages')}</div>}
       {!loading && !err && !pages.length && <div className="muted center" style={{ marginTop: 80 }}>{t('no_pages')}</div>}
-      {err && <div className="err" style={{ margin: 20 }}>
-        {t('reader_chapter_failed')} · {err}
-      </div>}
       {readingFailed && (
         <div className="reader-source-action panel">
+          <div className="err" role="alert">
+            {err ? `${t('reader_chapter_failed')} · ${err}` : t(imageFailed ? 'page_load_error' : 'no_pages')}
+          </div>
           <button className="btn small-btn" onClick={retryChapter}>{t('reader_retry_chapter')}</button>
+          <SourceReaderButton target={sourceReaderTarget(manga.sourceId, { titleId: manga.id, chapterId: ch.id })} />
+          {(manga.sourceId === 'allhen' || manga.sourceId === 'hentailib') &&
+            <SourceReaderButton external target={sourceReaderTarget(manga.sourceId, { titleId: manga.id, chapterId: ch.id })} />}
+          {manga.sourceId === 'allhen' &&
+            <SourceReaderButton external titlePage target={sourceReaderTarget(manga.sourceId, { titleId: manga.id })} />}
           {alternatives.map((alternative) => (
             <button key={alternative.manga.sourceId} className="btn small-btn" onClick={() => onSource(alternative)}>
               {t(alternative.manga.sourceId === manga.sourceId ? 'reader_updated_chapter' : 'reader_same_chapter')} · {alternative.sourceName}
@@ -352,6 +370,11 @@ export default function Reader({
           {!alternatives.length && <span className="muted" role="status">
             {t(checkingSources ? 'reader_checking_sources' : 'reader_no_alternatives')}
           </span>}
+        </div>
+      )}
+      {!readingFailed && !loading && isAndroid() && manga.sourceId === 'allhen' && (
+        <div className="reader-source-action panel">
+          <SourceReaderButton target={sourceReaderTarget(manga.sourceId, { titleId: manga.id, chapterId: ch.id })} />
         </div>
       )}
 
@@ -378,6 +401,7 @@ export default function Reader({
             <PageImage
               key={`${i}-${upscale}`}
               pageItem={p}
+              eager={i === 0 || i === resumePage.current}
               failureMessage={t('page_load_error')}
               onFailure={() => setImageFailed(true)}
               upscale={upscale}

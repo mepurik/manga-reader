@@ -69,6 +69,46 @@ select {
   height: 100%;
 }
 
+.android-nav { display: none; }
+
+@media (max-width: 760px) {
+  .android-shell { flex-direction: column-reverse; }
+  .android-shell > .sidebar { display: none; }
+  .android-nav {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: var(--sidebar);
+    border-top: 1px solid var(--border);
+  }
+  .android-nav button {
+    min-height: 56px;
+    background: transparent;
+    border: 0;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 4px;
+    padding: 4px;
+    font-size: 11px;
+    text-align: center;
+  }
+  .android-nav [aria-current='page'] { color: var(--accent); background: var(--panel2); }
+  .android-more {
+    position: absolute;
+    z-index: 45;
+    right: 8px;
+    bottom: calc(100% + 8px);
+  }
+  .android-more button {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    font-size: 14px;
+  }
+}
+
 .sidebar {
   width: 216px;
   overflow-y: auto;

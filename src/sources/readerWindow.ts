@@ -1,4 +1,5 @@
-import { httpUrl } from './public';
+import { encodedChapterPath, httpUrl } from './public';
+import { allhenChapterLink } from './allhenLink';
 
 const origins = {
   mangalib: 'https://mangalib.me',
@@ -49,11 +50,29 @@ function readerPath(sourceId: string, titleId?: string, chapterId?: string): str
       return chapterPath ? `/manga/${chapterPath}/` : title ? `/manga/${title}` : '/catalog';
     case 'inkstory':
       return chapterPath ? `/content/${chapterPath}` : title ? `/content/${title}` : '/content';
-    case 'readmanga':
-    case 'allhen':
-      return chapterPath ? `/${chapterPath}` : title ? `/${title}` : '/';
+    case 'allhen': {
+      const url = chapterId ? allhenChapterLink(chapterId) : undefined;
+      return url ? url.pathname + url.search : title ? `/${title}` : '/';
+    }
+    case 'readmanga': {
+      const path = chapterId && encodedChapterPath(chapterId);
+      return path ? `/${path}` : title ? `/${title}` : '/';
+    }
     case 'remanga':
       return title ? `/manga/${title}` : '/';
+    case 'mangalib':
+    case 'slashlib':
+    case 'hentailib': {
+      const [slug, coordinates] = chapterId?.split('::') || [];
+      const query = new URLSearchParams(coordinates);
+      const volume = query.get('volume');
+      const number = query.get('number');
+      const branch = query.get('branch_id');
+      if (slug && volume && number && /^\d+(?:\.\d+)?$/.test(volume) && /^\d+(?:\.\d+)?$/.test(number)) {
+        return `/ru/manga/${segment(slug)}/read/v${volume}/c${number}${branch && /^\d+$/.test(branch) ? `?bid=${branch}` : ''}`;
+      }
+      return title ? `/ru/manga/${title}` : '/';
+    }
     default:
       return title ? `/ru/manga/${title}` : '/';
   }

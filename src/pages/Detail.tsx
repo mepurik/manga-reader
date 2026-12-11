@@ -1,7 +1,10 @@
+import { enqueueDownloads, useDownloadQueue } from '../lib/downloadQueue';
+import { isAndroid } from '../lib/android';
 import { useEffect, useRef, useState } from 'react';
 import { findSource, getActiveSources, getSource, isExplicitManga, mangaPresentation } from '../sources';
 import { findSourceTitle, matchEvidence, withParserTimeout } from '../sources/match';
 import { sourceReaderTarget } from '../sources/readerWindow';
+import { sourceFailure } from '../sources/sourceFailure';
 import SourceReaderButton from '../components/SourceReaderButton';
 import type { Chapter, Lang, Manga } from '../sources/types';
 import type { Nav } from '../App';
@@ -41,6 +44,8 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
     markAllChapters,
     isChapterDownloaded,
     markChapterDownloaded,
+    profile,
+    rememberUpdateSource,
   } = useStore();
 
   const directSource = findSource(manga.sourceId);
@@ -59,10 +64,7 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
   const [err, setErr] = useState('');
   const [chapQuery, setChapQuery] = useState('');
   const [translation, setTranslation] = useState<{ key: string; text?: string } | null>(null);
-  const pendingDownloads = useRef(new Set<string>());
-  const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
-  const [downloadingAll, setDownloadingAll] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState('');
+  const { jobs } = useDownloadQueue();
 
   useEffect(() => {
     let cancelled = false;
@@ -135,7 +137,7 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
         }
       } catch (e) {
         if (!cancelled) {
-          const message = e instanceof Error ? e.message : String(e);
+          const message = sourceFailure(e, uiLang);
           setSourceErrors((prev) => [...prev, {
             sourceId: source.id,
             message: message.startsWith(`${source.name}:`) ? message : `${source.name}: ${message}`,
@@ -165,7 +167,7 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
         );
         setChapterLists((prev) => ({ ...prev, [key]: { chapters: filtered } }));
       }).catch((e) => {
-        setChapterLists((prev) => ({ ...prev, [key]: { chapters: [], error: e?.message || String(e) } }));
+        setChapterLists((prev) => ({ ...prev, [key]: { chapters: [], error: sourceFailure(e, uiLang) } }));
       });
     }
   }, [chapterTargets, lang, chapterRetry]);
@@ -226,49 +228,22 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
     }
   };
 
-  const handleDownloadChapter = async (ch: Chapter) => {
-    const key = JSON.stringify([mkey(activeManga), ch.id]);
-    if (pendingDownloads.current.has(key)) return;
-    pendingDownloads.current.add(key);
-    setDownloadingIds((prev) => ({ ...prev, [key]: true }));
-    try {
-      const src = getSource(activeManga.sourceId);
-      const pages = await src.pages(ch.id);
-      if (!pages.length) throw new Error(t('no_pages'));
-      const res = await downloadChapterToDisk(
-        getDisplayTitle(activeManga, uiLang),
-        ch.title || `Ch_${ch.number || ch.id}`,
-        pages,
-        settings.upscale,
-      );
-      if (!res.ok) throw new Error(res.error || t('download_failed'));
-      markChapterDownloaded(activeManga, ch, res.dir);
-    } catch (e: any) {
-      setErr(e?.message || String(e));
-    } finally {
-      pendingDownloads.current.delete(key);
-      setDownloadingIds((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
-  };
-
-  const handleDownloadAll = async () => {
-    if (downloadingAll || !chapters.length) return;
-    setDownloadingAll(true);
-    const ordered = [...chapters].reverse();
-    for (let i = 0; i < ordered.length; i++) {
-      const ch = ordered[i];
-      setDownloadProgress(`${i + 1} / ${ordered.length}`);
-      if (!isChapterDownloaded(activeManga, ch)) {
-        await handleDownloadChapter(ch);
-      }
-    }
-    setDownloadProgress('');
-    setDownloadingAll(false);
-  };
+  const downloadKey = (ch: Chapter) => JSON.stringify([profile.id, mkey(activeManga), ch.id]);
+  const queueChapters = (items: Chapter[]) => enqueueDownloads(
+    items.filter((ch) => !isChapterDownloaded(activeManga, ch)).map((ch) => ({
+      key: downloadKey(ch),
+      profileId: profile.id,
+      label: `${getDisplayTitle(activeManga, uiLang)} · ${ch.title}`,
+      async run() {
+        const pages = await withParserTimeout(getSource(activeManga.sourceId).pages(ch.id));
+        if (!pages.length) throw new Error(t('no_pages'));
+        const result = await downloadChapterToDisk(getDisplayTitle(activeManga, uiLang),
+          ch.title || `Ch_${ch.number || ch.id}`, pages, settings.upscale);
+        if (!result.ok) throw new Error(result.error || t('download_failed'));
+        markChapterDownloaded(activeManga, ch, result.dir);
+      },
+    })),
+  );
 
   const displayTitle = getDisplayTitle(displayManga, uiLang);
   const subtitle = getSubtitle(displayManga, uiLang);
@@ -303,7 +278,11 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
               <button
                 key={s.sourceId}
                 className={'chip' + (isCurrent ? ' on' : '')}
-                onClick={() => { setChosenSite(s.sourceId); setErr(''); }}
+                onClick={() => {
+                  setChosenSite(s.sourceId);
+                  rememberUpdateSource(libraryManga, s.manga);
+                  setErr('');
+                }}
               >
                 {s.sourceName}
                 {chapterLists[chapterRequestKey(s.manga, lang)]?.chapters.length !== undefined
@@ -474,7 +453,10 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
             <button
               className="btn"
               aria-pressed={saved}
-              onClick={() => toggleLibrary(libraryManga)}
+              onClick={() => {
+                if (!saved && activeSite) rememberUpdateSource(libraryManga, activeManga);
+                toggleLibrary(libraryManga);
+              }}
             >
               <Icon name="star" size={16} /> {saved ? t('in_library') : t('add_to_library')}
             </button>
@@ -485,15 +467,15 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
             )}
 
             {chapters.length > 0 && (
-              <button className="btn" onClick={handleDownloadAll} disabled={downloadingAll}>
+              <button className="btn" onClick={() => queueChapters([...chapters].reverse())}>
                 <Icon name="download" size={16} />{' '}
-                {downloadingAll ? `${t('downloading')} (${downloadProgress})` : t('download_all')}
+                {t('download_all')}
               </button>
             )}
 
-            <button className="btn" onClick={() => openDownloadsFolder()}>
+            {!isAndroid() && <button className="btn" onClick={() => openDownloadsFolder()}>
               <Icon name="folder" size={16} /> {t('open_downloads')}
-            </button>
+            </button>}
 
             <select className="select" value={lang} onChange={(e) => setLang(e.target.value as Lang)}>
               <option value="all">{t('lang_all')}</option>
@@ -574,7 +556,7 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
         {visibleChapters.map(({ c, idx: i }) => {
           const isRead = isChapterRead(activeManga, c);
           const dlPath = isChapterDownloaded(activeManga, c);
-          const isDlBusy = Boolean(downloadingIds[JSON.stringify([mkey(activeManga), c.id])]);
+          const isDlBusy = jobs.some((job) => job.key === downloadKey(c));
 
           return (
             <div
@@ -600,7 +582,8 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
                     className="ch-badge dl"
                     onClick={(e) => {
                       e.stopPropagation();
-                      openDownloadsFolder(dlPath);
+                      if (isAndroid()) nav.read(activeManga, chapters, i);
+                      else openDownloadsFolder(dlPath);
                     }}
                   >
                     {t('downloaded_badge')}
@@ -627,8 +610,9 @@ export default function Detail({ manga, nav }: { manga: Manga; nav: Nav }) {
                   disabled={isDlBusy}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (dlPath) openDownloadsFolder(dlPath);
-                    else handleDownloadChapter(c);
+                    if (dlPath && isAndroid()) nav.read(activeManga, chapters, i);
+                    else if (dlPath) openDownloadsFolder(dlPath);
+                    else queueChapters([c]);
                   }}
                 >
                   <Icon name={dlPath ? 'folder' : 'download'} size={15} />

@@ -38,6 +38,17 @@ function mockHttp(handler) {
 const chapterHtml = (images) => `<html><body><main class="reader__pages">${images}</main></body></html>`;
 const testFilter = { lang: 'all', adult: 'allow', hentai: 'hide' };
 
+test('MangaDex requests JSON and reports HTML and browser checks separately', async () => {
+  const source = sources.getSource('mangadex');
+  mockHttp((_url, opts) => {
+    assert.equal(opts.headers.Accept, 'application/json');
+    return { body: '<!doctype html><title>Unavailable</title>' };
+  });
+  await assert.rejects(source.pages('chapter'), /api\.mangadex\.org: сервер вернул HTML вместо JSON/);
+  mockHttp(() => ({ body: 'Bot challenge not passed, refresh this page' }));
+  await assert.rejects(source.pages('chapter'), { status: 403, browserCheck: true });
+});
+
 test('InkStory reads chapters outside the rendered rows and orders only the requested chapter images', async () => {
   const first = '00000000-0000-0000-0000-000000000001';
   const second = '00000000-0000-0000-0000-000000000002';
@@ -183,6 +194,12 @@ test('source reader opens the selected chapter through a dedicated app IPC actio
   assert.deepEqual(submitted, [{ action: 'open-source-reader', sourceId: 'comx', url: target.url }]);
   assert.equal(readerWindow.sourceReaderTarget('readmanga', { chapterId: 'acony/vol1/0' }).url,
     'https://1.readmanga.club/acony/vol1/0');
+  assert.equal(readerWindow.sourceReaderTarget('allhen', { chapterId: '%D1%82%D0%B5%D1%81%D1%82/vol1/119' }).url,
+    'https://20.allhen.online/%D1%82%D0%B5%D1%81%D1%82/vol1/119');
+  assert.equal(readerWindow.sourceReaderTarget('allhen', { chapterId: 'fixture/vol1/119?branch=2' }).url,
+    'https://20.allhen.online/fixture/vol1/119?branch=2');
+  assert.equal(readerWindow.sourceReaderTarget('hentailib', { chapterId: 'fixture::number=119&volume=1&branch_id=4808' }).url,
+    'https://hentailib.me/ru/manga/fixture/read/v1/c119?bid=4808');
   assert.equal(readerWindow.sourceReaderTarget('manhwatop', { chapterId: 'https://outside.test/' }).url,
     'https://manhwatop.com/');
   assert.equal(readerWindow.sourceReaderTarget('invalid', { query: 'Title' }), undefined);
@@ -234,7 +251,7 @@ test('reader refreshes a broken chapter link and publishes only sources with a r
 
 test('AllHentai validates chapter links, reads coordinates and keeps encoded title IDs', async () => {
   mockHttp(() => ({ body: `<html><table><tr class="item-row">
-    <td class="item-title" data-num="0"><a class="chapter-link" href="/%D1%82%D0%B5%D1%81%D1%82/vol1/57">Chapter</a></td>
+    <td class="item-title" data-num="0"><a class="chapter-link" href="/%D1%82%D0%B5%D1%81%D1%82/vol1/57?branch=2">Chapter</a></td>
     <td class="date" data-date="15.11.26"></td>
   </tr></table>
   <a class="chapter-link" href="/%D1%82%D0%B5%D1%81%D1%82/vol1/57">Comment about an existing chapter</a>
@@ -242,7 +259,7 @@ test('AllHentai validates chapter links, reads coordinates and keeps encoded tit
   <a class="chapter-link" href="https://other.example/%D1%82%D0%B5%D1%81%D1%82/vol1/58">Different site</a></html>` }));
   const chapters = await sources.getSource('allhen').chapters('тест', 'ru');
   assert.deepEqual(chapters.map(({ id, volume, number, title, date }) => [id, volume, number, title, date]),
-    [['%D1%82%D0%B5%D1%81%D1%82/vol1/57', '1', '57', 'Chapter', '15.11.26']]);
+    [['%D1%82%D0%B5%D1%81%D1%82/vol1/57?branch=2', '1', '57', 'Chapter', '15.11.26']]);
 });
 
 const allhenChapter = 'https://20.allhen.online/fixture/vol1/57';
@@ -259,8 +276,8 @@ function parseAllhenFixture(html) {
 }
 
 test('AllHentai uses the image list selected by the official reader, preserving its URL data', () => {
-  const pages = parseAllhenFixture(allhenManifest +
-    "<img id=\"mangaPicture\" data-original=\"https://cdn.example/one.jpg?token=it's%20ok\" src=\"/static/spinner.png\">");
+  const pages = parseAllhenFixture(allhenManifest + '<script>const flags = { blockedForAnonymous: false };</script>' +
+    "<img id=\"mangaPicture\" data-src=\"https://cdn.example/one.jpg?token=it's%20ok\" src=\"/static/spinner.png\">");
   assert.deepEqual(pages.map(({ url, referer }) => [url, referer]), [
     ["https://cdn.example/one.jpg?token=it%27s%20ok", allhenChapter],
     ["https://cdn.example/two's.jpg", allhenChapter],
@@ -268,8 +285,8 @@ test('AllHentai uses the image list selected by the official reader, preserving 
 });
 
 test('AllHentai preserves unavailable pages and recognizes explicit account and purchase requirements', () => {
-  assert.throws(() => parseAllhenFixture(allhenManifest), /заглушки.*для текущей сессии/);
-  assert.throws(() => parseAllhenFixture(allhenManifest + '<img id="mangaPicture" src="/static/deleted1.png">'), /заглушки/);
+  assert.throws(() => parseAllhenFixture(allhenManifest), /получило заглушку/);
+  assert.throws(() => parseAllhenFixture(allhenManifest + '<img id="mangaPicture" src="/static/deleted1.png">'), /получило заглушку/);
   assert.throws(() => parseAllhenFixture(allhenManifest + '<form class="purchase-form"></form>'), /покупку или подписку/);
   assert.throws(() => parseAllhenFixture('<script>UI.ViewContext.useContext("blockedForAnonymous");</script>'), /войти в аккаунт или подтвердить возраст/);
 });
@@ -277,6 +294,18 @@ test('AllHentai preserves unavailable pages and recognizes explicit account and 
 test('AllHentai accepts the legacy single-argument reader manifest', () => {
   const pages = parseAllhenFixture("<script>rm_h.initReader([['https://cdn.example', '', '/one.jpg']]);</script>");
   assert.equal(pages[0].url, 'https://cdn.example/one.jpg');
+});
+
+test('AllHentai strips the site parameter from persistent chapter IDs and image referers', async () => {
+  const adapter = sources.getSource('allhen');
+  mockHttp(() => ({ body: `<html><script>window.user_hash = 'fixture128';</script>
+    <table><tr class="item-row"><td class="item-title"><a class="chapter-link" href="/fixture/vol1/128?branch=2&amp;d=fixture128">128</a></td></tr></table></html>` }));
+  const [chapter] = await adapter.chapters('fixture', 'ru');
+  assert.equal(chapter.id, 'fixture/vol1/128?branch=2');
+  const pages = allhen.parseAllhenPages(new DOMParser().parseFromString(
+    '<html><script>rm_h.initReader([["https://cdn.example", "", "/one.jpg"]]);</script></html>', 'text/html'),
+    'https://20.allhen.online/fixture/vol1/128?d=fixture128');
+  assert.equal(pages[0].referer, 'https://20.allhen.online/fixture/vol1/128');
 });
 
 test('Lib adapters fail an incomplete manifest instead of using the CDN root as a page', async () => {

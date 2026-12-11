@@ -1,12 +1,12 @@
 {
   "name": "manga-reader-rust",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MangaReader — Rust & Upscaler Edition",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && cargo build --release --locked",
+    "build": "vite build && cargo build --release --locked && node --input-type=module -e \"import {copyFileSync} from 'node:fs'; copyFileSync('target/release/manga-reader-rust.exe', 'manga-reader-rust.exe')\"",
     "build:ui": "vite build",
-    "start": "npm run build:ui && cargo run --release --locked",
+    "start": "npm run build && .\\manga-reader-rust.exe",
     "typecheck": "tsc",
     "test": "node --test"
   },

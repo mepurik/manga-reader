@@ -32,6 +32,8 @@ use tao::{
 use url::Url;
 use wry::{RequestAsyncResponder, WebViewBuilder};
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
+mod offline;
+mod app_update;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
@@ -72,6 +74,7 @@ struct PrepareChapterPayload {
 }
 
 enum AppEvent {
+    RestartForUpdate,
     OpenSourceReader(String, String),
     OpenAccount(String),
     ReadAccountPage(String),
@@ -109,6 +112,16 @@ fn source_reader_url(source: &str, value: &str) -> Option<Url> {
     let expected = http_url(origin)?;
     let url = http_url(value)?;
     (url.scheme() == "https" && url.origin() == expected.origin()).then_some(url)
+}
+
+fn publish_account_cookies(source: &str, account: &wry::WebView, app: &wry::WebView) {
+    let Some(url) = account_site(source) else { return };
+    let Ok(jar) = account.cookies_for_url(url) else { return };
+    let header = jar.iter().map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+        .collect::<Vec<_>>().join("; ");
+    let payload = serde_json::json!({ "sourceId": source, "cookies": header });
+    let script = format!("window.dispatchEvent(new CustomEvent('account-page-result', {{detail: {payload}}}));");
+    let _ = app.evaluate_script(&script);
 }
 
 #[cfg(test)]
@@ -153,11 +166,22 @@ fn account_page_script(source: &str) -> String {
       }};
       const pattern = paths[sourceId];
       const items = [];
+      const progress = [];
       const seen = new Set();
       for (const a of document.querySelectorAll('a[href]')) {{
         const u = new URL(a.href, location.href);
         if (u.host !== location.host) continue;
         const match = u.pathname.match(pattern);
+        if (match && (sourceId === 'mangalib' || sourceId === 'remanga')) {{
+          const marked = a.closest('[data-read="true"], [data-is-read="true"], [data-read-status="read"]');
+          if (marked && sourceId === 'mangalib' && u.pathname.includes('/read/')) {{
+            const number = u.searchParams.get('number');
+            const volume = u.searchParams.get('volume');
+            if (number && volume && /^\d+(?:\.\d+)?$/.test(number) && /^\d+(?:\.\d+)?$/.test(volume)) {{
+              progress.push({{ id: match[1], volume, number }});
+            }}
+          }}
+        }}
         if (!match || seen.has(match[1])) continue;
         const img = a.querySelector('img');
         if (!img) continue;
@@ -166,7 +190,16 @@ fn account_page_script(source: &str) -> String {
         seen.add(match[1]);
         items.push({{ id: match[1], sourceId, title, cover: img?.currentSrc || img?.src || '' }});
       }}
-      return {{ sourceId, page: location.href, items }};
+      if (sourceId === 'remanga') {{
+        for (const a of document.querySelectorAll('a[href]')) {{
+          if (!a.closest('[data-read="true"], [data-is-read="true"], [data-read-status="read"]')) continue;
+          const url = new URL(a.href, location.href);
+          const chapterId = url.pathname.match(/^\/chapter\/(\d+)\/?$/)?.[1];
+          const id = a.closest('[data-manga-slug]')?.getAttribute('data-manga-slug');
+          if (url.origin === location.origin && chapterId && id) progress.push({{ id, chapterId }});
+        }}
+      }}
+      return {{ sourceId, page: location.href, items, progress }};
     }})()"#)
 }
 
@@ -916,7 +949,7 @@ fn proxy_response(status: u16, body: Vec<u8>) -> Response<Cow<'static, [u8]>> {
         .unwrap()
 }
 
-fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncResponder) {
+fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncResponder, events: tao::event_loop::EventLoopProxy<AppEvent>) {
     if req.headers().get(header::ORIGIN).and_then(|value| value.to_str().ok()) != Some(APP_ORIGIN) {
         responder.respond(proxy_response(403, Vec::new()));
         return;
@@ -943,6 +976,31 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
     let body_bytes = req.into_body();
 
     rayon::spawn(move || {
+        if path == "/app-update/check" {
+            let result = match app_update::check() {
+                Ok(update) => serde_json::json!({ "current": app_update::VERSION, "update": update }),
+                Err(error) => serde_json::json!({ "current": app_update::VERSION, "error": error.to_string() }),
+            };
+            responder.respond(json_ok_response(&result));
+            return;
+        }
+
+        if path == "/app-update/install" {
+            #[derive(Deserialize)]
+            struct InstallRequest { version: String }
+            let result = serde_json::from_slice::<InstallRequest>(&body_bytes)
+                .map_err(Box::<dyn std::error::Error>::from)
+                .and_then(|request| app_update::stage_and_launch(&request.version));
+            match result {
+                Ok(()) => {
+                    responder.respond(json_ok_response(&serde_json::json!({ "ok": true })));
+                    let _ = events.send_event(AppEvent::RestartForUpdate);
+                }
+                Err(error) => responder.respond(json_ok_response(&serde_json::json!({ "error": error.to_string() }))),
+            }
+            return;
+        }
+
         if path == "/configure-cache" {
             if let Ok(cfg) = serde_json::from_slice::<CacheConfigPayload>(&body_bytes) {
                 let limit = cfg.limit_mb.clamp(500, 10_000);
@@ -1006,6 +1064,13 @@ fn handle_mhttp_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespon
                     error: Some(error.to_string()),
                 }
             })));
+            return;
+        }
+
+        if path == "/offline-pages" {
+            let result = serde_json::from_slice::<OpenFolderPayload>(&body_bytes).ok()
+                .and_then(|payload| offline::pages(&downloads_dir(), Path::new(&payload.path)).ok());
+            responder.respond(json_ok_response(&serde_json::json!({ "pages": result })));
             return;
         }
 
@@ -1161,6 +1226,24 @@ fn handle_mimg_async(req: http::Request<Vec<u8>>, responder: RequestAsyncRespond
             return;
         };
 
+        if url_obj.path() == "/offline" {
+            let bytes = url_obj.query_pairs().find(|(key, _)| key == "path")
+                .and_then(|(_, path)| offline::resolve(&downloads_dir(), Path::new(path.as_ref())).ok())
+                .filter(|path| offline::is_page(path))
+                .and_then(|path| fs::read(path).ok());
+            let response = match bytes {
+                Some(bytes) => match image_type(&bytes) {
+                    Some((mime, _)) => Response::builder().header(header::CONTENT_TYPE, mime)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Cow::Owned(bytes)).unwrap(),
+                    None => proxy_response(404, Vec::new()),
+                },
+                None => proxy_response(404, Vec::new()),
+            };
+            responder.respond(response);
+            return;
+        }
+
         let mut target_url = String::new();
         let mut referer = String::new();
         let mut up_mode = String::from("off");
@@ -1218,6 +1301,7 @@ fn main() -> wry::Result<()> {
     let event_loop: EventLoop<AppEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let account_proxy = event_loop.create_proxy();
+    let update_proxy = event_loop.create_proxy();
     let _ = cache_cleanup(2048, 7);
     let window = WindowBuilder::new()
         .with_title("MangaReader")
@@ -1250,6 +1334,13 @@ fn main() -> wry::Result<()> {
                 ) {
                     if action != "open-source-reader" && account_site(source).is_none() { return; }
                     let event = match action {
+                        "open-source-browser" if matches!(source, "allhen" | "hentailib") => {
+                            if let Some(url) = value.get("url").and_then(|v| v.as_str())
+                                .and_then(|url| source_reader_url(source, url)) {
+                                let _ = Command::new("explorer.exe").arg(url.as_str()).spawn();
+                            }
+                            return;
+                        }
                         "open-source-reader" => {
                             let Some(url) = value.get("url").and_then(|v| v.as_str())
                                 .and_then(|url| source_reader_url(source, url)) else { return };
@@ -1265,8 +1356,8 @@ fn main() -> wry::Result<()> {
             }
         })
         .with_custom_protocol("app".into(), |_id, req| handle_app_request(req))
-        .with_asynchronous_custom_protocol("mhttp".into(), |_id, req, responder| {
-            handle_mhttp_async(req, responder);
+        .with_asynchronous_custom_protocol("mhttp".into(), move |_id, req, responder| {
+            handle_mhttp_async(req, responder, update_proxy.clone());
         })
         .with_asynchronous_custom_protocol("mimg".into(), |_id, req, responder| {
             handle_mimg_async(req, responder);
@@ -1280,6 +1371,7 @@ fn main() -> wry::Result<()> {
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(AppEvent::RestartForUpdate) => *control_flow = ControlFlow::Exit,
             Event::UserEvent(AppEvent::OpenSourceReader(source, value)) => {
                 let Some(url) = source_reader_url(&source, &value) else { return };
                 if let Some((reader_window, reader_view)) = reader_windows.get(&source) {
@@ -1346,20 +1438,8 @@ fn main() -> wry::Result<()> {
                 }
             }
             Event::UserEvent(AppEvent::ReadAccountCookies(source)) => {
-                if let Some(url) = account_site(&source) {
-                    let cookie_view = account_windows.get(&source).map_or(&webview, |(_, view)| view);
-                    let jar = cookie_view.cookies_for_url(url).unwrap_or_default();
-                    let header = jar
-                        .iter()
-                        .map(|c| format!("{}={}", c.name(), c.value()))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    let payload = serde_json::json!({ "sourceId": source, "cookies": header }).to_string();
-                    let js = format!(
-                        "window.dispatchEvent(new CustomEvent('account-page-result', {{detail: {payload}}}));"
-                    );
-                    let _ = webview.evaluate_script(&js);
-                }
+                let cookie_view = account_windows.get(&source).map_or(&webview, |(_, view)| view);
+                publish_account_cookies(&source, cookie_view, &webview);
             }
             Event::UserEvent(AppEvent::AccountPageResult(result)) => {
                 let js = format!("window.dispatchEvent(new CustomEvent('account-page-result', {{detail: {result}}}));");
@@ -1369,6 +1449,11 @@ fn main() -> wry::Result<()> {
                 if window_id == main_id {
                     *control_flow = ControlFlow::Exit;
                 } else {
+                    if let Some((window, account)) = account_windows.get("allhen") {
+                        if window.id() == window_id {
+                            publish_account_cookies("allhen", account, &webview);
+                        }
+                    }
                     account_windows.retain(|_, (w, _)| w.id() != window_id);
                     reader_windows.retain(|_, (w, _)| w.id() != window_id);
                 }

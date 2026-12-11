@@ -1,4 +1,4 @@
-import { reqJson } from '../lib/http';
+import { HttpError, reqJson } from '../lib/http';
 import { httpUrl } from './public';
 import { GENRES, type CatalogFilter, type Chapter, type Lang, type Manga, type Page, type Source } from './types';
 
@@ -199,10 +199,15 @@ function libSource(opts: {
       const url = cleanQuery ? `${API}/manga/${slug}/chapter?${cleanQuery}` : `${API}/manga/${slug}/chapter`;
       const [srv, r] = await Promise.all([
         getServer(),
-        reqJson(url, { headers }),
+        reqJson(url, { headers }).catch((error: unknown) => {
+          if (opts.id === 'hentailib' && error instanceof HttpError && error.status === 404 && !error.browserCheck) {
+            throw new Error('HentaiLib: API не отдаёт страницы этой главы (HTTP 404). Проверьте доступ в окне HentaiLib.');
+          }
+          throw error;
+        }),
       ]);
       const entries: unknown = r.data?.pages;
-      if (!Array.isArray(entries)) throw new Error(`${opts.name}: источник не вернул список страниц главы.`);
+      if (!Array.isArray(entries) || !entries.length) throw new Error(`${opts.name}: источник не вернул список страниц главы.`);
       const base = srv.replace(/\/+$/, '');
       return entries.map((p) => {
         const raw = p?.url || p?.image;

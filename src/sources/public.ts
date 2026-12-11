@@ -38,3 +38,11 @@ export function encodedChapterPath(id: string): string | undefined {
     return undefined;
   }
 }
+
+export function encodedChapterLink(id: string): string | undefined {
+  const queryAt = id.indexOf('?');
+  const path = encodedChapterPath(queryAt < 0 ? id : id.slice(0, queryAt));
+  if (!path) return;
+  const query = queryAt < 0 ? '' : id.slice(queryAt + 1);
+  return query && !/[#\r\n]/.test(query) ? `${path}?${query}` : path;
+}

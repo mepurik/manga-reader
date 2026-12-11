@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import type { Chapter, Manga, Page } from './sources/types';
 import Browse from './pages/Browse';
 import Library from './pages/Library';
+import Offline from './pages/Offline';
+import Updates from './pages/Updates';
+import AppUpdate from './components/AppUpdate';
+import { isAndroid } from './lib/android';
 import History from './pages/History';
 import Settings from './pages/Settings';
 import Detail from './pages/Detail';
@@ -15,7 +19,7 @@ import { useStore } from './lib/store';
 import { initAllhenAuth } from './lib/allhenAuth';
 import type { I18nKey } from './lib/i18n';
 
-export type Tab = 'browse' | 'hentai' | 'library' | 'bookmarks' | 'history' | 'stats' | 'profiles' | 'settings';
+export type Tab = 'browse' | 'hentai' | 'library' | 'offline' | 'updates' | 'bookmarks' | 'history' | 'stats' | 'profiles' | 'settings';
 
 export type View =
   | { t: 'tab' }
@@ -32,6 +36,8 @@ const tabs: { id: Tab; labelKey: I18nKey; icon: string }[] = [
   { id: 'browse', labelKey: 'nav_browse', icon: 'home' },
   { id: 'hentai', labelKey: 'nav_hentai', icon: 'lock' },
   { id: 'library', labelKey: 'nav_library', icon: 'library' },
+  { id: 'offline', labelKey: 'nav_offline', icon: 'download' },
+  { id: 'updates', labelKey: 'nav_updates', icon: 'book' },
   { id: 'bookmarks', labelKey: 'nav_bookmarks', icon: 'bookmark' },
   { id: 'history', labelKey: 'nav_history', icon: 'history' },
   { id: 'stats', labelKey: 'nav_stats', icon: 'stats' },
@@ -47,6 +53,18 @@ export default function App() {
   const mainRef = useRef<HTMLElement>(null);
   const scrollPositions = useRef<Record<string, number>>({});
   const view = stack[stack.length - 1];
+  const android = isAndroid();
+  const [mobileMenu, setMobileMenu] = useState(false);
+  useEffect(() => {
+    if (!android) return;
+    window.mangaBack = () => {
+      if (mobileMenu) { setMobileMenu(false); return true; }
+      if (stack.length > 1) { setStack((current) => current.slice(0, -1)); return true; }
+      if (tab !== 'browse') { setTab('browse'); return true; }
+      return false;
+    };
+    return () => { delete window.mangaBack; };
+  }, [android, mobileMenu, stack.length, tab]);
   const shellView = view.t === 'reader' ? stack[stack.length - 2] : view;
   const todayKey = new Date().toISOString().slice(0, 10);
   const today = stats.days[todayKey];
@@ -133,7 +151,7 @@ export default function App() {
   return (
     <>
     {reader}
-    <div className="shell" style={reader ? { display: 'none' } : undefined}>
+    <div className={android ? 'shell android-shell' : 'shell'} style={reader ? { display: 'none' } : undefined}>
       <aside className="sidebar">
         <div className="logo">
           <svg width="32" height="32" viewBox="0 0 256 256" style={{ flexShrink: 0 }} aria-hidden>
@@ -244,8 +262,32 @@ export default function App() {
         </button>
       </aside>
 
+      {android && <nav className="android-nav" aria-label="MangaReader">
+        {tabs.filter(({ id }) => ['browse', 'library', 'updates', 'offline'].includes(id)).map((item) =>
+          <button key={item.id} aria-current={tab === item.id && view.t === 'tab' ? 'page' : undefined}
+            onClick={() => { setTab(item.id); setStack([{ t: 'tab' }]); setMobileMenu(false); }}>
+            <Icon name={item.icon} size={20} />{t(item.labelKey)}
+          </button>)}
+        <button aria-expanded={mobileMenu} onClick={() => setMobileMenu(!mobileMenu)}>
+          <Icon name="settings" size={20} />{uiLang === 'ru' ? 'Ещё' : 'More'}
+        </button>
+        {mobileMenu && <div className="android-more panel">
+          {tabs.filter(({ id }) => !['browse', 'library', 'updates', 'offline'].includes(id)).map((item) =>
+            <button key={item.id} onClick={() => {
+              setTab(item.id);
+              if (item.id === 'hentai') setOpenedHentai(true);
+              setStack([{ t: 'tab' }]);
+              setMobileMenu(false);
+            }}><Icon name={item.icon} size={20} />{t(item.labelKey)}</button>)}
+          <button onClick={() => updateSettings({ uiLang: uiLang === 'ru' ? 'en' : 'ru' })}>
+            {uiLang === 'ru' ? 'English' : 'Русский'}
+          </button>
+        </div>}
+      </nav>}
+
       <main ref={mainRef} className="content">
         <ErrorBoundary onReset={nav.back}>
+          <AppUpdate showSettings={tab === 'settings' && view.t === 'tab'} />
           {/* Keep tab content mounted while a title is open so catalogue
               state and scroll offsets survive "back". */}
           {shellView.t === 'detail' && (
@@ -265,6 +307,8 @@ export default function App() {
             <div style={{ display: tab === 'library' ? 'block' : 'none' }}>
               <Library nav={nav} />
             </div>
+            {tab === 'offline' && <Offline nav={nav} />}
+            {tab === 'updates' && <Updates key={profile.id} nav={nav} />}
             <div style={{ display: tab === 'bookmarks' ? 'block' : 'none' }}>
               <Bookmarks nav={nav} active={tab === 'bookmarks' && view.t === 'tab'} />
             </div>

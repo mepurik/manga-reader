@@ -1,4 +1,5 @@
 import type { Page } from '../sources/types';
+import { androidRequest, isAndroid } from './android';
 
 declare global {
   interface Window {
@@ -30,7 +31,7 @@ const isRust = () => typeof window !== 'undefined' && Boolean(window.__RUST_BACK
 const hasElectron = () => typeof window !== 'undefined' && Boolean(window.api);
 
 export const isBrowserCheck = (html: string): boolean =>
-  /id=["']challenge-form|\/cdn-cgi\/challenge-platform|turnstile\/v0\/api\.js\?onload=__gtr|(?:<title[^>]*>[^<]*)(?:making sure you.{0,12}re not a bot|just a moment|checking your browser)/i.test(html);
+  /id=["']challenge-form|\/cdn-cgi\/challenge-platform|turnstile\/v0\/api\.js\?onload=__gtr|^Bot challenge not passed\b|(?:<title[^>]*>[^<]*)(?:making sure you.{0,12}re not a bot|just a moment|checking your browser)/i.test(html);
 
 export class HttpError extends Error {
   readonly browserCheck: boolean;
@@ -42,6 +43,11 @@ export class HttpError extends Error {
 }
 
 export async function reqText(url: string, opts?: ReqOpts): Promise<string> {
+  if (isAndroid()) {
+    const { status, text } = await androidRequest<{ status: number; text: string }>('http', { url, opts });
+    if (status < 200 || status >= 300) throw new HttpError(status, url, text);
+    return text;
+  }
   if (isRust()) {
     const r = await fetch('http://mhttp.localhost/proxy', {
       method: 'POST',
@@ -65,7 +71,10 @@ export async function reqText(url: string, opts?: ReqOpts): Promise<string> {
 }
 
 export async function reqJson<T = any>(url: string, opts?: ReqOpts): Promise<T> {
-  return JSON.parse(await reqText(url, opts));
+  const text = await reqText(url, { ...opts, headers: { Accept: 'application/json', ...opts?.headers } });
+  if (isBrowserCheck(text)) throw new HttpError(403, url, text);
+  if (text.trimStart().startsWith('<')) throw new SyntaxError(`${new URL(url).hostname}: сервер вернул HTML вместо JSON`);
+  return JSON.parse(text);
 }
 
 export async function reqDoc(url: string, opts?: ReqOpts): Promise<Document> {
@@ -75,10 +84,15 @@ export async function reqDoc(url: string, opts?: ReqOpts): Promise<Document> {
 
 export const proxied = (url?: string, referer?: string, upscale?: string, cookie?: string) => {
   if (!url) return '';
+  if (isAndroid()) {
+    if (url.startsWith(location.origin + '/offline?')) return url;
+    return `/image?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(referer || '')}`;
+  }
   const up = upscale && upscale !== 'off' ? `&up=${encodeURIComponent(upscale)}` : '';
   const ref = referer ? `&r=${encodeURIComponent(referer)}` : '';
   const ck = cookie ? `&c=${encodeURIComponent(cookie)}` : '';
   if (isRust()) {
+    if (url.startsWith('http://mimg.localhost/offline?')) return url;
     return `http://mimg.localhost/img?v=2&u=${encodeURIComponent(url)}${ref}${up}${ck}`;
   }
   if (hasElectron()) {
@@ -86,6 +100,22 @@ export const proxied = (url?: string, referer?: string, upscale?: string, cookie
   }
   return url;
 };
+
+export async function offlinePages(path: string): Promise<Page[]> {
+  if (isAndroid()) {
+    const { pages } = await androidRequest<{ pages: string[] }>('offline', { id: path });
+    return pages.map((page) => ({ url: `${location.origin}/offline?id=${encodeURIComponent(path)}&page=${encodeURIComponent(page)}` }));
+  }
+  if (!isRust()) return [];
+  const response = await fetch('http://mhttp.localhost/offline-pages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  if (!response.ok) return [];
+  const { pages }: { pages: string[] | null } = await response.json();
+  return (pages || []).map((file) => ({ url: `http://mimg.localhost/offline?path=${encodeURIComponent(file)}` }));
+}
 
 export interface CacheStats { bytes: number; files: number }
 
@@ -157,6 +187,7 @@ export async function downloadChapterToDisk(
     pages: pages.map((p) => ({ url: p.url, referer: p.referer, cookie: p.cookie })),
     upscale: upscale || 'off',
   };
+  if (isAndroid()) return androidRequest<DownloadResult>('download', payload);
   if (isRust()) {
     const r = await fetch('http://mhttp.localhost/download-chapter', {
       method: 'POST',

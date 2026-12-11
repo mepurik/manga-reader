@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../lib/store';
-import { catalogSources } from '../sources';
-import type { Manga } from '../sources/types';
+import { catalogSources, getSource } from '../sources';
+import { withParserTimeout } from '../sources/match';
+import type { Chapter, Manga } from '../sources/types';
 import Icon from '../components/Icon';
+import ReadingBackup from '../components/ReadingBackup';
 
 function resizeImageToDataUrl(file: File, maxSize = 160): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -31,7 +33,7 @@ function resizeImageToDataUrl(file: File, maxSize = 160): Promise<string> {
 }
 
 export default function Profiles() {
-  const { profiles, profile, switchProfile, addProfile, updateProfileAvatar, deleteProfile, importLibrary, uiLang, t } = useStore();
+  const { profiles, profile, switchProfile, addProfile, updateProfileAvatar, deleteProfile, importLibrary, library, restoreReadingData, uiLang, t } = useStore();
   const [name, setName] = useState('');
   const [newAvatar, setNewAvatar] = useState<string | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -41,9 +43,11 @@ export default function Profiles() {
   const [candidates, setCandidates] = useState<Manga[]>([]);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
   const [accountMessage, setAccountMessage] = useState('');
+  const [progress, setProgress] = useState<{ manga: Manga; chapter: Chapter }[]>([]);
 
   useEffect(() => {
-    const onResult = (event: Event) => {
+    let active = true;
+    const onResult = async (event: Event) => {
       try {
         const raw = (event as CustomEvent).detail;
         const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -53,17 +57,33 @@ export default function Profiles() {
           typeof m.title === 'string' && typeof m.cover === 'string',
         ) as Manga[];
         setCandidates(items);
+        setProgress([]);
         setChosen(new Set(items.map((m) => m.id)));
         setAccountMessage(items.length
           ? (uiLang === 'ru' ? `Найдено на открытой странице: ${items.length}` : `Found on the open page: ${items.length}`)
           : (uiLang === 'ru' ? 'На открытой странице тайтлы не найдены. Перейдите в библиотеку аккаунта и повторите.' : 'No titles found. Open your account library and try again.'));
+        const marks: { id?: unknown; chapterId?: unknown; volume?: unknown; number?: unknown }[] =
+          Array.isArray(result.progress) ? result.progress : [];
+        const found: { manga: Manga; chapter: Chapter }[] = [];
+        for (const id of new Set(marks.map((mark) => mark?.id).filter((id) => typeof id === 'string'))) {
+          if (!active) return;
+          const manga = [...items, ...library].find((item) => item.sourceId === accountSource && item.id === id);
+          if (!manga) continue;
+          const chapters = await withParserTimeout(getSource(accountSource).chapters(manga.id, 'all')).catch(() => []);
+          for (const chapter of chapters) {
+            if (marks.some((mark) => mark?.id === id && (accountSource === 'remanga'
+              ? mark.chapterId === chapter.id
+              : mark.number === chapter.number && mark.volume === chapter.volume))) found.push({ manga, chapter });
+          }
+        }
+        if (active) setProgress(found);
       } catch {
         setAccountMessage(uiLang === 'ru' ? 'Не удалось прочитать страницу аккаунта.' : 'Could not read the account page.');
       }
     };
     window.addEventListener('account-page-result', onResult);
-    return () => window.removeEventListener('account-page-result', onResult);
-  }, [accountSource, uiLang]);
+    return () => { active = false; window.removeEventListener('account-page-result', onResult); };
+  }, [accountSource, uiLang, profile.id, library]);
 
   const accountAction = (action: string) => {
     if (!window.ipc) {
@@ -101,6 +121,7 @@ export default function Profiles() {
 
   return (
     <div>
+      <ReadingBackup key={profile.id} />
       <h2 className="h">{t('prof_title')}</h2>
       <p className="muted" style={{ marginTop: -6, marginBottom: 14 }}>
         {t('prof_desc')}
@@ -222,6 +243,22 @@ export default function Profiles() {
           </button>
         </div>
         {accountMessage && <p className="muted">{accountMessage}</p>}
+        {progress.length > 0 && <div>
+          <p>{uiLang === 'ru' ? 'Найдено отмеченных глав' : 'Read chapters found'}: {progress.length}</p>
+          <ul>{progress.slice(0, 10).map(({ manga, chapter }) => <li key={JSON.stringify([manga.id, chapter.id])}>
+            {manga.title} · {chapter.title}
+          </li>)}</ul>
+          <button className="btn" onClick={() => {
+            const readChapters: Record<string, Record<string, number>> = {};
+            for (const { manga, chapter } of progress) {
+              const key = `${manga.sourceId}:${manga.id}`;
+              (readChapters[key] ??= {})[chapter.id] = Date.now();
+            }
+            restoreReadingData({ library: [], history: [], bookmarks: [], readChapters });
+            setProgress([]);
+            setAccountMessage(uiLang === 'ru' ? 'Отметки чтения импортированы.' : 'Read markers imported.');
+          }}>{uiLang === 'ru' ? 'Импортировать отметки' : 'Import read markers'}</button>
+        </div>}
         {candidates.length > 0 && <>
           <div style={{ maxHeight: 300, overflowY: 'auto', marginTop: 12 }}>
             {candidates.map((m) => <label key={m.id} className="row" style={{ gap: 8, padding: 5 }}>

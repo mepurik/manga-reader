@@ -1,4 +1,4 @@
-import { HttpError, proxied } from '../lib/http';
+import { proxied } from '../lib/http';
 import { findSource, getActiveSources, isExplicitManga, type SourceSettings } from './index';
 import { findSourceTitle, withParserTimeout } from './match';
 import type { Chapter, Lang, Manga, Page } from './types';
@@ -51,11 +51,6 @@ export async function loadChapterPages(sourceId: string, chapterId: string): Pro
     if (!source) return [];
     return source.pages(chapterId);
   }), 18_000);
-}
-
-export function chapterLoadMessage(error: unknown): string {
-  if (error instanceof HttpError) return `HTTP ${error.status}`;
-  return error instanceof Error ? error.message : String(error);
 }
 
 export async function discoverChapterAlternatives(

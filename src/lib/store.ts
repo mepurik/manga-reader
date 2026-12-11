@@ -3,6 +3,7 @@ import type { Chapter, ContentFilter, Lang, Manga, UILang } from '../sources/typ
 import { canShowMangaMetadata, catalogSources, isExplicitManga } from '../sources';
 import { ANILIST_ID } from './anilist';
 import { tr, type I18nKey } from './i18n';
+import type { ReadingData } from './readingBackup';
 
 export type ReadMode = 'webtoon' | 'single' | 'double';
 export type UpscaleMode = 'off' | 'rust_manga_hq';
@@ -69,6 +70,9 @@ interface ProfileData {
   stats: StatsData;
   readChapters: Record<string, Record<string, number>>;
   downloadedChapters: Record<string, Record<string, string>>;
+  offline?: Record<string, { manga: Manga; chapter: Chapter }>;
+  updateSources?: Record<string, Manga>;
+  updateBaselines?: Record<string, string>;
 }
 
 interface State {
@@ -294,6 +298,40 @@ export function useStore() {
     stats: data.stats,
     readChapters: data.readChapters,
     downloadedChapters: data.downloadedChapters,
+    offline: data.offline || {},
+    updateSources: data.updateSources || {},
+    updateBaselines: data.updateBaselines || {},
+    rememberUpdateBaselines: (values: Record<string, string>) => upd((d) => ({
+      ...d, updateBaselines: { ...d.updateBaselines, ...values },
+    }), profile.id),
+    rememberUpdateSource: (title: Manga, source: Manga) => upd((d) => ({
+      ...d, updateSources: { ...d.updateSources, [mkey(title)]: source },
+    }), profile.id),
+    restoreReadingData: (incoming: ReadingData) => upd((current) => {
+      const library = current.library.slice();
+      for (const item of incoming.library) {
+        if (libraryIndex(library, item) < 0) library.push(item);
+      }
+      const history = new Map<string, HistoryItem>();
+      for (const entry of [...current.history, ...incoming.history]) {
+        const key = mkey(entry.manga);
+        if ((history.get(key)?.at ?? -1) < entry.at) history.set(key, entry);
+      }
+      const bookmarks = new Map<string, Bookmark>();
+      for (const entry of [...current.bookmarks, ...incoming.bookmarks]) {
+        if ((bookmarks.get(entry.id)?.at ?? -1) < entry.at) bookmarks.set(entry.id, entry);
+      }
+      const readChapters = { ...current.readChapters };
+      for (const [key, incomingChapters] of Object.entries(incoming.readChapters)) {
+        const chapters = { ...readChapters[key] };
+        for (const [id, at] of Object.entries(incomingChapters)) {
+          chapters[id] = Math.max(chapters[id] || 0, at);
+        }
+        readChapters[key] = chapters;
+      }
+      return { ...current, library, history: [...history.values()].sort((a, b) => b.at - a.at).slice(0, 100),
+        bookmarks: [...bookmarks.values()].sort((a, b) => b.at - a.at), readChapters };
+    }, profile.id),
     settings: state.settings,
     uiLang,
     t: (k: I18nKey) => tr(uiLang, k),
@@ -413,7 +451,7 @@ export function useStore() {
     isChapterDownloaded: (m: Manga, ch: Chapter): string | undefined => {
       const tk = mkey(m);
       const ck = cKey(ch);
-      return data.downloadedChapters[tk]?.[ck] || data.downloadedChapters[tk]?.[ch.id];
+      return data.downloadedChapters[tk]?.[ch.id] || (ch.volume ? undefined : data.downloadedChapters[tk]?.[ck]);
     },
 
     markChapterDownloaded: (m: Manga, ch: Chapter, folderPath: string) =>
@@ -425,6 +463,7 @@ export function useStore() {
         return {
           ...d,
           downloadedChapters: { ...d.downloadedChapters, [tk]: existing },
+          offline: { ...d.offline, [JSON.stringify([tk, ch.id])]: { manga: m, chapter: ch } },
         };
       }, profile.id),
 

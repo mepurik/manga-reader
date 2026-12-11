@@ -15,11 +15,13 @@ import {
 } from '../lib/allhenAuth';
 import { clearImageCache, configureCache, getCacheStats } from '../lib/http';
 import Icon from '../components/Icon';
+import { isAndroid } from '../lib/android';
 
 export default function Settings() {
-  const { settings, updateSettings, t } = useStore();
+  const { settings, uiLang, updateSettings, t } = useStore();
   const scrollSens = settings.scrollSensitivity ?? 1.0;
   const [allhenLoggedIn, setAllhenLoggedIn] = useState(hasAllhenSession());
+  const [allhenError, setAllhenError] = useState('');
   const [cacheStats, setCacheStats] = useState({ bytes: 0, files: 0 });
   const [cacheMsg, setCacheMsg] = useState('');
 
@@ -234,13 +236,22 @@ export default function Settings() {
         <div className="setting-row">
           <div className="setting-info">
             <div className="setting-title">{t('set_allhen')}</div>
-            <div className="setting-sub">{t('set_allhen_desc')}</div>
+            <div className="setting-sub">{isAndroid()
+              ? (uiLang === 'ru' ? 'Войдите на сайте и вернитесь в MangaReader.' : 'Sign in on the website, then return to MangaReader.')
+              : t('set_allhen_desc')}</div>
             <div className="setting-sub">
-              {allhenLoggedIn ? t('allhen_status_on') : t('allhen_status_off')}
+              {isAndroid() && allhenLoggedIn
+                ? (uiLang === 'ru' ? 'Данные сессии доступны' : 'Session data available')
+                : allhenLoggedIn ? t('allhen_status_on') : t('allhen_status_off')}
             </div>
+            {allhenError && <p role="alert">{allhenError}</p>}
           </div>
           <div className="seg-group">
-            <button className="seg-btn" onClick={openAllhenAccount}>
+            <button className="seg-btn" onClick={() => {
+              setAllhenError('');
+              void openAllhenAccount(uiLang === 'ru').catch(() =>
+                setAllhenError(uiLang === 'ru' ? 'Не удалось открыть AllHentai.' : 'Could not open AllHentai.'));
+            }}>
               {t('allhen_login')}
             </button>
             <button className="seg-btn" onClick={readAllhenCookies}>

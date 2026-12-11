@@ -6,7 +6,8 @@ import {
   requireAllhenSession,
 } from '../lib/allhenAuth';
 import type { CatalogFilter, Chapter, Lang, Manga, Page, Source } from './types';
-import { encodedChapterPath, httpUrl, publicSourceDoc } from './public';
+import { httpUrl, publicSourceDoc } from './public';
+import { allhenChapterId, allhenChapterLink, rememberAllhenReaderParameter } from './allhenLink';
 
 /**
  * AllHentai (https://20.allhen.online/) uses the same engine family as
@@ -25,6 +26,7 @@ import { encodedChapterPath, httpUrl, publicSourceDoc } from './public';
  */
 
 const WEB = ALLHEN_WEB;
+
 const API = `${WEB}/api/catalog/search`;
 const REF = `${WEB}/`;
 
@@ -43,7 +45,7 @@ const isDeletedPlaceholder = (url: string): boolean =>
   /\/static\/deleted|deleted1\.(?:png|jpg|webp)|deleted_/i.test(url);
 
 const deletedError = (): Error =>
-  new Error('AllHentai: сайт вернул заглушки вместо страниц для текущей сессии.');
+  new Error('AllHentai: окно приложения получило заглушку. Если глава доступна в обычном браузере, откройте её там.');
 
 const loginError = (e?: any): Error => {
   const msg = String(e?.message || e || '');
@@ -177,20 +179,24 @@ export function parseAllhenPages(doc: Document, pageUrl: string): Page[] {
     throw new Error('AllHentai: сайт требует покупку или подписку для этой главы.');
   }
   const scripts = Array.from(doc.querySelectorAll('script:not([src])'), (node) => node.textContent || '').join('\n');
-  if (doc.querySelector('.mtr-message, a.save-mature, form[action*="/internal/auth"]')
-      || (scripts.includes('blockedForAnonymous') && !doc.querySelector('.user-avatar'))) {
+  const explicitlyBlocked = /\bblockedForAnonymous["']?\s*[:=]\s*(?:true\b|!0\b|1\b)/.test(scripts);
+  const rows = allhenPageRows(doc);
+  const anonymousNotice = !rows && !doc.querySelector('.user-avatar, #mangaPicture') &&
+    /useContext\(["']blockedForAnonymous["']\)/.test(scripts);
+  if (doc.querySelector('.mtr-message, a.save-mature, form[action*="/internal/auth"]') || explicitlyBlocked || anonymousNotice) {
     throw new Error('AllHentai: сайт просит войти в аккаунт или подтвердить возраст. Затем обновите сессию в настройках.');
   }
 
-  const asPage = (url: string): Page => ({ url, referer: pageUrl, cookie: getAllhenCookie(url) });
-  const rows = allhenPageRows(doc);
+  const referer = new URL(pageUrl);
+  referer.searchParams.delete('d');
+  const asPage = (url: string): Page => ({ url, referer: referer.href, cookie: getAllhenCookie(url) });
   if (rows) {
     const entries = rows.map(([host, , path, , , alternative]) => ({
       primary: typeof host === 'string' && typeof path === 'string' && path ? fixUrl(host + path, pageUrl) : '',
       alternate: typeof alternative === 'string' ? fixUrl(alternative, pageUrl) : '',
     }));
     const rendered = doc.querySelector('#mangaPicture');
-    const preview = fixUrl(rendered?.getAttribute('data-original') || rendered?.getAttribute('src') || '', pageUrl);
+    const preview = pickSrc(rendered);
     // The site can publish an alternate URL alongside the one its reader actually uses.
     const primarySelected = Boolean(preview && !isDeletedPlaceholder(preview)
       && preview === entries[0].primary && preview !== entries[0].alternate);
@@ -274,17 +280,19 @@ export const allhen: Source = {
 
   async chapters(id: string, _lang: Lang): Promise<Chapter[]> {
     const doc = await reqDoc(`${WEB}/${encodeURIComponent(id)}`, { headers: allhenHeaders() });
+    rememberAllhenReaderParameter(doc);
     const out = new Map<string, Chapter>();
     doc.querySelectorAll('tr.item-row > td.item-title > a.chapter-link[href]').forEach((a) => {
       const link = httpUrl(a.getAttribute('href'), WEB);
       if (link?.origin !== WEB || !link.pathname.startsWith(`/${encodeURIComponent(id)}/`)) return;
       const path = link.pathname.slice(1);
-      if (out.has(path)) return;
+      const chapterId = allhenChapterId(link);
+      if (!chapterId || out.has(chapterId)) return;
       const parts = /\/vol(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)(?:\/|$)/i.exec(path);
       const row = a.closest('tr.item-row');
       const raw = row?.querySelector('td.item-title')?.getAttribute('data-num');
-      out.set(path, {
-        id: path,
+      out.set(chapterId, {
+        id: chapterId,
         title: a.textContent?.trim() || path,
         volume: parts?.[1],
         number: parts?.[2] ?? (raw && Number.isFinite(Number(raw)) ? String(Number(raw) / 10) : undefined),
@@ -297,10 +305,14 @@ export const allhen: Source = {
 
   async pages(chapterId: string): Promise<Page[]> {
     requireAllhenSession();
-    const path = encodedChapterPath(chapterId);
-    if (!path) throw new Error('AllHentai: неверный адрес главы.');
-    const pageUrl = `${WEB}/${path}`;
-    const titleUrl = new URL(path.split('/')[0], REF).href;
+    let url = allhenChapterLink(chapterId);
+    if (!url) throw new Error('AllHentai: неверный адрес главы.');
+    const titleUrl = new URL(url.pathname.split('/')[1], REF).href;
+    if (!url.searchParams.has('d')) {
+      rememberAllhenReaderParameter(await publicSourceDoc('AllHentai', titleUrl, { headers: allhenHeaders() }));
+      url = allhenChapterLink(chapterId) ?? url;
+    }
+    const pageUrl = url.href;
     const doc = await publicSourceDoc('AllHentai', pageUrl, {
       headers: allhenHeaders({ Accept: 'text/html,application/xhtml+xml', Referer: titleUrl }),
     }).catch((error) => {
@@ -308,7 +320,7 @@ export const allhen: Source = {
       if (error.status === 401) throw loginError(error);
       if (error.status === 403) throw new Error('AllHentai: сайт отклонил запрос главы (HTTP 403). Обновите сессию в настройках.');
       if (error.status === 404) throw new Error('AllHentai: адрес главы недоступен для текущего запроса (HTTP 404).');
-      throw error;
+      throw new Error(`AllHentai: не удалось загрузить главу (HTTP ${error.status}).`);
     });
     return parseAllhenPages(doc, pageUrl);
   },
